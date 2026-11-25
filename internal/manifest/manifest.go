@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -128,6 +129,46 @@ func (m *Manifest) Write(dir string) (mdPath, jsonPath string, err error) {
 		return "", "", err
 	}
 	return mdPath, jsonPath, nil
+}
+
+// Main runs `clickhouse-diagnostic manifest`. mainFlags is the main
+// command's flag set, listed in the manifest.
+func Main(argv []string, mainFlags *flag.FlagSet, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("manifest", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {
+		fmt.Fprintln(stderr, "Usage: clickhouse-diagnostic manifest [flags]\n\n"+
+			"Write security-manifest.md (summary for review) and security-manifest.json (every query, table,\n"+
+			"column, path and connection) describing what the tool reads, sends and writes. Offline: no\n"+
+			"ClickHouse connection is made. Run from the release folder (it reads queries.* and alerts/).\n\nFlags:")
+		fs.PrintDefaults()
+	}
+	outDir := fs.String("out-dir", ".", "directory to write the two files to")
+	root := fs.String("queries-root", ".", "directory holding queries.cloud/, queries.onprem/ and queries.gov/")
+	alertsDir := fs.String("alerts-dir", "./alerts", "directory containing alert YAML rule files")
+	analysisDir := fs.String("analysis-dir", "./queries.query_analysis", "directory containing query-analysis SQL files")
+	if err := fs.Parse(argv); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "manifest: unexpected argument %q\n", fs.Arg(0))
+		return 2
+	}
+	m, err := Build(Options{Root: *root, AlertsDir: *alertsDir, AnalysisDir: *analysisDir, Flags: mainFlags})
+	if err != nil {
+		fmt.Fprintf(stderr, "manifest: %v\n", err)
+		return 1
+	}
+	md, js, err := m.Write(*outDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "manifest: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "Wrote %s\nWrote %s\n%s\n", md, js, m.summaryLine())
+	return 0
 }
 
 func (m *Manifest) summaryLine() string {
