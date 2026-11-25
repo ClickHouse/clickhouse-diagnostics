@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -108,6 +109,26 @@ const (
 	MarkdownFile = "security-manifest.md"
 	JSONFile     = "security-manifest.json"
 )
+
+// Write renders both files into dir.
+func (m *Manifest) Write(dir string) (mdPath, jsonPath string, err error) {
+	js, err := m.JSON()
+	if err != nil {
+		return "", "", err
+	}
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return "", "", err
+	}
+	mdPath = filepath.Join(dir, MarkdownFile)
+	jsonPath = filepath.Join(dir, JSONFile)
+	if err := os.WriteFile(mdPath, []byte(m.Markdown()), 0644); err != nil {
+		return "", "", err
+	}
+	if err := os.WriteFile(jsonPath, js, 0644); err != nil {
+		return "", "", err
+	}
+	return mdPath, jsonPath, nil
+}
 
 func (m *Manifest) summaryLine() string {
 	var parts []string
