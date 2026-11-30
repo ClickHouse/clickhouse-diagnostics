@@ -1444,6 +1444,11 @@ func resolveLocalCollector(setting, mode, name string) (skip bool, err error) {
 // defaultWindows is what a query's own {from:<default>} covers in a full run.
 const defaultWindows = "7 days for most log tables, 3 days for part_log and metric_log_coordination, 1 day for text_log and zookeeper_log"
 
+// crashLogNote: system.crash_log has no time window in any run — every
+// crash the table retains is collected (gov: the latest 100) — so no window
+// on this line may be read as covering it.
+const crashLogNote = "crash_log is not windowed (every retained crash)"
+
 // windowNote is the window: line of execution_log.txt — what the collectors
 // actually covered. An essential collection caps every default look-back to
 // EssentialLookback, counted back from now (query.expandWindowPlaceholders);
@@ -1451,26 +1456,36 @@ const defaultWindows = "7 days for most log tables, 3 days for part_log and metr
 func windowNote(from, to time.Time, essential bool) string {
 	if !from.IsZero() || !essential {
 		if from.IsZero() && to.IsZero() {
-			return "each query's own default look-back (" + defaultWindows + ")"
+			return "each query's own default look-back (" + defaultWindows + "); " + crashLogNote
 		}
-		return describeWindow(from, to)
+		return describeWindow(from, to) + "; " + crashLogNote
 	}
+	return cappedWindow(to) + " for every time-windowed log table (essential collection; -collect full uses each query's own default look-back); " + crashLogNote
+}
+
+// cappedWindow is the essential window: EssentialLookback back from now,
+// closed at -to when it was given.
+func cappedWindow(to time.Time) string {
 	last := fmt.Sprintf("the last %.0f hours", collectmode.EssentialLookback.Hours())
-	if !to.IsZero() {
-		return last + " (from now) → " + to.UTC().Format("2006-01-02 15:04:05 UTC") + " (essential collection)"
+	if to.IsZero() {
+		return last
 	}
-	return last + " for every log table (essential collection; -collect full uses each query's own default look-back)"
+	return last + " (from now) → " + to.UTC().Format("2006-01-02 15:04:05 UTC")
 }
 
 // switchedWindowNote is the window: line of a full run that switched to
 // essential mid-run: the collectors before the switch used their defaults,
-// the ones after it at most EssentialLookback. An explicit -from is unchanged.
+// the ones after it at most EssentialLookback — both closed at -to when it
+// was given. An explicit -from is unchanged by the switch.
 func switchedWindowNote(from, to time.Time) string {
 	if !from.IsZero() {
-		return describeWindow(from, to)
+		return describeWindow(from, to) + "; " + crashLogNote
 	}
-	return fmt.Sprintf("each query's own default look-back until the switch to essential (%s), at most the last %.0f hours after it",
-		defaultWindows, collectmode.EssentialLookback.Hours())
+	before := "each query's own default look-back (" + defaultWindows + ")"
+	if !to.IsZero() {
+		before = describeWindow(from, to)
+	}
+	return before + " until the switch to essential, " + cappedWindow(to) + " after it; " + crashLogNote
 }
 
 func describeWindow(from, to time.Time) string {
