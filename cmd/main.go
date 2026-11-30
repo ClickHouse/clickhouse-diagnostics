@@ -489,11 +489,7 @@ func main() {
 	if collectionNote != "" {
 		rec.SetMeta("collection", collectionNote)
 	}
-	if collectFrom.IsZero() && collectTo.IsZero() {
-		rec.SetMeta("window", "each query's own default look-back (7 days for most log tables, 3 days for part_log and metric_log_coordination, 1 day for text_log and zookeeper_log)")
-	} else {
-		rec.SetMeta("window", describeWindow(collectFrom, collectTo))
-	}
+	rec.SetMeta("window", windowNote(collectFrom, collectTo, false))
 	// How much to collect: the load probe decides the starting mode (auto),
 	// and the watchdog can still switch a full run to essential when the
 	// server starts timing out.
@@ -507,11 +503,13 @@ func main() {
 		}
 		watch.Trip(why)
 		collectLine += " — " + strings.Join(append(notes, "1-day windows", "full-tier collectors skipped"), "; ")
+		rec.SetMeta("window", windowNote(collectFrom, collectTo, true))
 	}
 	watch.OnTrip(func(reason string) {
 		notes := applyEssential(client, timeoutExplicit)
 		fmt.Printf("\nSwitching to an essential collection: %s (%s)\n", reason, strings.Join(notes, "; "))
 		rec.SetMeta("collect", "started full, switched to essential: "+reason+" — "+strings.Join(append(notes, "1-day windows", "remaining full-tier collectors skipped"), "; "))
+		rec.SetMeta("window", switchedWindowNote(collectFrom, collectTo))
 	})
 	// No Keeper session while replicated tables are read-only: the queries
 	// that wait for a session are skipped, with this reason, everywhere.
@@ -1443,6 +1441,53 @@ func resolveLocalCollector(setting, mode, name string) (skip bool, err error) {
 // describeWindow renders the resolved --from / --to window for the
 // operator, spelling out which end fell back to the query's own default
 // so a half-specified window is not mistaken for a full one.
+// defaultWindows is what a query's own {from:<default>} covers in a full run.
+const defaultWindows = "7 days for most log tables, 3 days for part_log and metric_log_coordination, 1 day for text_log and zookeeper_log"
+
+// crashLogNote: system.crash_log has no time window in any run — every
+// crash the table retains is collected (gov: the latest 100) — so no window
+// on this line may be read as covering it.
+const crashLogNote = "crash_log is not windowed (every retained crash)"
+
+// windowNote is the window: line of execution_log.txt — what the collectors
+// actually covered. An essential collection caps every default look-back to
+// EssentialLookback, counted back from now (query.expandWindowPlaceholders);
+// an explicit -from always wins.
+func windowNote(from, to time.Time, essential bool) string {
+	if !from.IsZero() || !essential {
+		if from.IsZero() && to.IsZero() {
+			return "each query's own default look-back (" + defaultWindows + "); " + crashLogNote
+		}
+		return describeWindow(from, to) + "; " + crashLogNote
+	}
+	return cappedWindow(to) + " for every time-windowed log table (essential collection; -collect full uses each query's own default look-back); " + crashLogNote
+}
+
+// cappedWindow is the essential window: EssentialLookback back from now,
+// closed at -to when it was given.
+func cappedWindow(to time.Time) string {
+	last := fmt.Sprintf("the last %.0f hours", collectmode.EssentialLookback.Hours())
+	if to.IsZero() {
+		return last
+	}
+	return last + " (from now) → " + to.UTC().Format("2006-01-02 15:04:05 UTC")
+}
+
+// switchedWindowNote is the window: line of a full run that switched to
+// essential mid-run: the collectors before the switch used their defaults,
+// the ones after it at most EssentialLookback — both closed at -to when it
+// was given. An explicit -from is unchanged by the switch.
+func switchedWindowNote(from, to time.Time) string {
+	if !from.IsZero() {
+		return describeWindow(from, to) + "; " + crashLogNote
+	}
+	before := "each query's own default look-back (" + defaultWindows + ")"
+	if !to.IsZero() {
+		before = describeWindow(from, to)
+	}
+	return before + " until the switch to essential, " + cappedWindow(to) + " after it; " + crashLogNote
+}
+
 func describeWindow(from, to time.Time) string {
 	const layout = "2006-01-02 15:04:05 UTC"
 	switch {
