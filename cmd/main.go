@@ -974,6 +974,7 @@ func main() {
 			WithHostInfo(hostReport).
 			WithAirgap(*airgapFlag).
 			WithCollectMode(collectKind(watch), rec.Meta("collect"), skippedCollectors(rec)).
+			WithLastHourOnly(lastHourCollectors(rec)).
 			WithDetachedScope(detachedScope).
 			WithKeeperDown(keeperDownReason != "").
 			WithStop(watch.OverBudget)

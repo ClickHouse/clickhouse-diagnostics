@@ -40,6 +40,7 @@ type Generator struct {
 		skipped       []string
 	}
 	skippedPanels []string // heavy panels not built in an essential run
+	lastHourOnly  []string // collectors re-run over the last hour after their default window failed
 	detachedScope string   // {detached_scope} for the detached panel (see query.DetachedScope)
 	keeperDown    bool     // no Keeper session: skip the panels that wait for one
 	stop          func() bool
@@ -83,6 +84,23 @@ var heavyPanels = map[string]bool{
 func (g *Generator) WithCollectMode(kind, summary string, skipped []string) *Generator {
 	g.collectMode.kind, g.collectMode.summary, g.collectMode.skipped = kind, summary, skipped
 	return g
+}
+
+// WithLastHourOnly names the collectors whose default window failed and
+// that hold the last hour only (the text_log collectors on a server too busy
+// for a day of logs): their panels say so instead of "last 24 h".
+func (g *Generator) WithLastHourOnly(names []string) *Generator {
+	g.lastHourOnly = names
+	return g
+}
+
+func (g *Generator) lastHour(collector string) bool {
+	for _, n := range g.lastHourOnly {
+		if n == collector {
+			return true
+		}
+	}
+	return false
 }
 
 func (g *Generator) essential() bool { return g.collectMode.kind == "essential" }
@@ -4438,7 +4456,8 @@ document.addEventListener('DOMContentLoaded',function(){
 
     const cap=DATA.text_log_row_cap||rows.length;
     document.getElementById('logs-scope').textContent=
-      'Warning and worse (Warning, Error, Critical, Fatal) from system.text_log, last 24 h, newest first'
+      'Warning and worse (Warning, Error, Critical, Fatal) from system.text_log, '
+      +(DATA.text_log_last_hour_only?'the last hour only (the 24 h read failed on this server, on memory or time)':'last 24 h')+', newest first'
       +(rows.length>=cap?' — capped at the most recent '+cap+' rows; the complete raw files are under Collected Files.':'.');
 
     const sel=document.getElementById('log-level-filter');

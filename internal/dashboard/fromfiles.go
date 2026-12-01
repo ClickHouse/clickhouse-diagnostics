@@ -126,6 +126,7 @@ func (g *Generator) collectFromFiles() map[string]interface{} {
 	if tl, ok := g.filesRows("logs", "system.text_log"); ok {
 		p["text_log"] = textLogPanel(tl, host)
 		p["text_log_row_cap"] = textLogRowCap
+		p["text_log_last_hour_only"] = g.lastHour("system.text_log")
 	}
 
 	// ── Part log (3 days: the collector's window) ──
