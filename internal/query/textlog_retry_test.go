@@ -150,3 +150,21 @@ func TestExecutor_TextLogRetryWatchdog(t *testing.T) {
 		}
 	}
 }
+
+// Review: the switch to essential that a first-attempt timeout triggers can
+// spend the rest of the time budget (its setting probes run in the trip
+// callback); the budget is checked again before the retry is sent.
+func TestExecutor_TextLogRetryRechecksBudgetAfterTrip(t *testing.T) {
+	client, seen := retryServer(t, "Code: 159. DB::Exception: Timeout exceeded: elapsed 30.0 seconds. (TIMEOUT_EXCEEDED)")
+	w := collectmode.NewWatchdog(0).WithTripBudget(time.Nanosecond) // the trip starts a budget that is already spent
+	w.Start()
+	rec := runlog.New()
+	_, _ = NewExecutor(client).WithMode("onprem").WithRecorder(rec).WithWatchdog(w).
+		ExecuteQueries(retryQueries(t, "system.text_log.sql"), t.TempDir())
+	if strings.Join(*seen, ",") != "1d" {
+		t.Errorf("retry sent with the budget spent: %v", *seen)
+	}
+	if e := rec.Entries(); len(e) != 1 || e[0].Status != "failed" || !strings.Contains(e[0].Error, "TIMEOUT_EXCEEDED") {
+		t.Errorf("want the first failure recorded: %+v", e)
+	}
+}

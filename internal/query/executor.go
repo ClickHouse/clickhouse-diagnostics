@@ -44,6 +44,9 @@ type Executor struct {
 	watch *collectmode.Watchdog
 	// maxLookback caps every {from:<default>} window (essential: 1 day).
 	maxLookback time.Duration
+	// observed: executeQuery showed this collector's attempts to the
+	// watchdog itself (a text_log retry), so ExecuteQueries must not.
+	observed bool
 	// detachedScope / detachedScopeP fill {detached_scope(_p)}.
 	detachedScope, detachedScopeP string
 	// keeperDown: skip collectors that need a live Keeper session, with
@@ -178,8 +181,11 @@ func (e *Executor) ExecuteQueries(queries map[string]internal.QueryFile, outputD
 			continue
 		}
 		started := time.Now()
+		e.observed = false
 		err := e.executeQuery(query, finalOutputDir, timestamp)
-		e.watch.Observe(query.Name, time.Since(started), err)
+		if !e.observed { // a retried collector has shown each attempt itself
+			e.watch.Observe(query.Name, time.Since(started), err)
+		}
 		if err != nil {
 			fmt.Printf("Error executing query '%s': %v\n", query.Name, err)
 			errorCount++
@@ -276,20 +282,25 @@ func (e *Executor) executeQuery(query internal.QueryFile, outputDir, timestamp s
 	retried := ""
 	if class := e.lastHourRetryClass(query.Name, err); class != "" {
 		// A server at its memory limit, or too slow for a day of text_log:
-		// the last hour still shows what it is logging now. A first-attempt
-		// timeout is shown to the watchdog — it must still switch a full run
-		// to essential; a recovered memory failure is not, or it and the
-		// retry would count as two slow queries in a row. The note carries
-		// the error class only: Extra is not redacted in gov mode.
-		if strings.HasPrefix(class, "TIMEOUT") || strings.HasPrefix(class, "client") {
-			e.watch.Observe(query.Name, elapsed, err)
+		// the last hour still shows what it is logging now. The watchdog sees
+		// each attempt once, with its own duration (ExecuteQueries skips its
+		// cumulative one): a first-attempt timeout still switches a full run
+		// to essential, a fast retry does not extend a slow streak. The
+		// switch runs setting probes in its callback, so the budget is
+		// checked again before the retry is sent. The note carries the error
+		// class only: Extra is not redacted in gov mode.
+		e.observed = true
+		e.watch.Observe(query.Name, elapsed, err)
+		if !e.watch.OverBudget() {
+			retried = fmt.Sprintf("last hour only — the default window failed after %.0f s: %s", elapsed.Seconds(), class)
+			fmt.Printf("Retrying '%s' over the last hour: the default window failed (%s)\n", query.Name, class)
+			again := time.Now()
+			if sqlText, err = build(textLogRetryWindow); err == nil {
+				result, err = e.client.ExecuteQuery(sqlText)
+			}
+			e.watch.Observe(query.Name, time.Since(again), err)
+			elapsed = time.Since(started)
 		}
-		retried = fmt.Sprintf("last hour only — the default window failed after %.0f s: %s", elapsed.Seconds(), class)
-		fmt.Printf("Retrying '%s' over the last hour: the default window failed (%s)\n", query.Name, class)
-		if sqlText, err = build(textLogRetryWindow); err == nil {
-			result, err = e.client.ExecuteQuery(sqlText)
-		}
-		elapsed = time.Since(started)
 	}
 	if err != nil {
 		e.rec.Record(runlog.Entry{Stage: "collector", Name: query.Name, Source: query.DirName, Status: "failed",
