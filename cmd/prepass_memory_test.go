@@ -104,3 +104,25 @@ func TestInspectBundle_MemoryCompositionPerHost(t *testing.T) {
 		}
 	}
 }
+
+// Review: with max_server_memory_usage = 0 (auto) the server's limit is the
+// ratio of the memory it may use — the cgroup ceiling in a container, not
+// the host's RAM.
+func TestInspectBundle_MemoryLimitFromCgroup(t *testing.T) {
+	b := memBundle(85*gib, 228177555, nil)
+	b["system.server_settings"] = []map[string]any{
+		{"name": "max_server_memory_usage", "value": "0"},
+		{"name": "max_server_memory_usage_to_ram_ratio", "value": "0.9"},
+	}
+	b["system.asynchronous_metrics"] = append(b["system.asynchronous_metrics"],
+		map[string]any{"metric": "CGroupMemoryTotal", "value": fmt.Sprint(100 * gib)})
+	for i, r := range b["system.asynchronous_metrics"] {
+		if r["metric"] == "OSMemoryTotal" {
+			b["system.asynchronous_metrics"][i] = map[string]any{"metric": "OSMemoryTotal", "value": fmt.Sprint(512 * gib)}
+		}
+	}
+	out := runPrepassAZL(t, b)
+	if !strings.Contains(out, "= 94 % of the server limit (90.00 GiB)") || !strings.Contains(out, "P-70") {
+		t.Errorf("the cgroup ceiling is not the limit:\n%s", out)
+	}
+}

@@ -603,7 +603,14 @@ def memory_checks(base: str, add) -> None:
         lim = num(ss.get("max_server_memory_usage")) or 0
         if lim > 0:
             return lim
-        ram = ha.get(host, ha.get("", {})).get("OSMemoryTotal")
+        # Auto (0): the server takes the ratio of the memory it may use —
+        # the cgroup ceiling in a container (CGroupMemoryTotal, 0 = none),
+        # not the host's RAM, which can be many times larger.
+        a = ha.get(host, ha.get("", {}))
+        ram = a.get("OSMemoryTotal") or 0
+        cg = a.get("CGroupMemoryTotal") or 0
+        if cg > 0 and (not ram or cg < ram):
+            ram = cg
         ratio = num(ss.get("max_server_memory_usage_to_ram_ratio")) or 0.9
         return ram * ratio if ram else 0
 
