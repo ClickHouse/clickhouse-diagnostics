@@ -620,7 +620,11 @@ def memory_checks(base: str, add) -> None:
         if not tracked:
             continue
         a = ha.get(host, {})
-        explained = sum(m.get(k, 0) for k in _MEM_PARTS_METRICS) + sum(a.get(k, 0) for k in _MEM_PARTS_ASYNC)
+        # The byte-counted caches moved between tables over versions (25.x
+        # reports MarkCacheBytes & co. in asynchronous_metrics): take each from
+        # metrics, else from the same host's asynchronous_metrics.
+        explained = (sum(m[k] if k in m else a.get(k, 0) for k in _MEM_PARTS_METRICS)
+                     + sum(a.get(k, 0) for k in _MEM_PARTS_ASYNC))
         nodes.append({"host": host, "tracked": tracked, "limit": limit_for(host), "explained": explained,
                       "objects": m.get("MetadataFromKeeperCacheObjects", 0), "async": a})
     if not nodes:
@@ -631,21 +635,25 @@ def memory_checks(base: str, add) -> None:
     # HC-5.1 — memory against the limit; on one node, also its slope.
     hot = [n for n in nodes if n["limit"] and n["tracked"] >= 0.8 * n["limit"]]
     if hot:
-        worst = hot[0]
+        worst = max(hot, key=lambda n: n["tracked"] / n["limit"])  # nearest ITS limit, not the largest
         pct = 100 * worst["tracked"] / worst["limit"]
         who = f" on {worst['host']}" if worst["host"] else ""
         ev = f"tracked memory {human(worst['tracked'])} = {pct:.0f} % of the server limit ({human(worst['limit'])}){who}"
         if len(nodes) > 1:
             ev += f"; {len(hot)} of {len(nodes)} hosts ≥ 80 %"
-        ml = [r for r in read_jsonl(first("system.metric_log_7_days_*.jsonl", base)) if num(r.get("avg_memory_tracking_bytes"))]
+        # Hours without samples are not rows, so the fit runs on the hours'
+        # own timestamps and the span is the elapsed time, not the row count.
+        ml = [r for r in read_jsonl(first("system.metric_log_7_days_*.jsonl", base))
+              if num(r.get("avg_memory_tracking_bytes")) and parse_dt(r.get("time"))]
         if len(nodes) == 1 and len(ml) >= 6:
             ys = [num(r["avg_memory_tracking_bytes"]) for r in ml]
-            xs = list(range(len(ys)))
+            t0 = parse_dt(ml[0]["time"])
+            xs = [(parse_dt(r["time"]) - t0).total_seconds() / 3600 for r in ml]
             mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
             den = sum((x - mx) ** 2 for x in xs)
             slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den if den else 0  # bytes per hour
             if slope > 0:
-                ev += f"; rising {slope * 24 / gib:.1f} GiB a day over {len(ys)} h of metric_log"
+                ev += f"; rising {slope * 24 / gib:.1f} GiB a day over {max(xs) - min(xs):.0f} h of metric_log"
                 left = (worst["limit"] - worst["tracked"]) / slope
                 ev += f" — about {int(left)} h to the limit" if left >= 0 else " — already past the limit"
         add("critical" if pct >= 90 else "warning", "memory", "server memory close to its limit",
@@ -673,11 +681,13 @@ def memory_checks(base: str, add) -> None:
         "system.metrics / system.asynchronous_metrics (FilesystemCacheBytes is on disk and not counted)", "HC-5.10")
 
     # P-70 — a metadata cache of an object-storage-with-Keeper disk that explains it.
+    # Most of the TRACKED memory, not half of the unexplained share (which
+    # could be a quarter of the total).
     cached = [n for n in heavy if n["objects"] >= 10_000_000
-              and n["objects"] * _KEEPER_META_BYTES_PER_OBJECT >= 0.5 * unexplained(n)]
+              and n["objects"] * _KEEPER_META_BYTES_PER_OBJECT >= 0.5 * n["tracked"]]
     if not cached:
         return
-    c = cached[0]
+    c = max(cached, key=lambda n: n["tracked"] / n["limit"] if n["limit"] else 0)
     est = c["objects"] * _KEEPER_META_BYTES_PER_OBJECT
     ev = (f"MetadataFromKeeperCacheObjects = {int(c['objects']):,} — at ~{_KEEPER_META_BYTES_PER_OBJECT} B each about "
           f"{human(est)} of the {human(unexplained(c))} unexplained")
@@ -698,10 +708,11 @@ def memory_checks(base: str, add) -> None:
                 r2 = (b * b * sxx) / syy
                 if r2 >= 0.9 and b > 0:
                     ev += f"; across {len(nodes)} hosts memory ≈ {human(my - b * mx)} + {b:.0f} B × objects (r² {r2:.2f})"
-    ev += (" — mitigation, one node at a time: SYSTEM DROP DISK METADATA CACHE <disk>; SYSTEM JEMALLOC PURGE "
-           "(the node stalls while it runs, about 94 s per 25M objects); fix: upstream (stale entries for removed parts)")
+    ev += (" — an estimate, not a measurement (the cache reports objects, not bytes): confirm first on a node whose cache "
+           "is small — SYSTEM DROP DISK METADATA CACHE <disk>; SYSTEM JEMALLOC PURGE, one node at a time, stalls it about 94 s "
+           "per 25M objects — both MemoryTracking and the object count must fall; only then treat the cache as the holder")
     add("critical" if c["limit"] and c["tracked"] >= 0.9 * c["limit"] else "warning", "memory",
-        "the metadata cache of an object-storage-with-Keeper disk holds most of the server's memory", ev, "HC-5.10/P-70")
+        "memory consistent with P-70: the metadata cache of an object-storage-with-Keeper disk could hold most of it", ev, "HC-5.10/P-70")
 
 
 def lag_and_schedule_pool_checks(base: str, add) -> None:
