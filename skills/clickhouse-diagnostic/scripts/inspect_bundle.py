@@ -767,20 +767,36 @@ def cloud_patterns_checks(base: str, add) -> None:
         e = str(r.get("exception") or "")
         if "IP_ADDRESS_NOT_ALLOWED" in e or "Code: 195" in e:
             hits.append(f"refreshable view {r.get('database')}.{r.get('view')}: IP_ADDRESS_NOT_ALLOWED on a remote read (definer host restriction)")
+    # system.errors keeps its last message until a restart: only a denial
+    # raised in the day before collection is part of a current regression;
+    # an older one is reported as history, with its time.
+    collected = parse_dt((read_jsonl(first("system.version_*.jsonl", base)) or [{}])[0].get("collected_at"))
+    history = []
     for r in errs:
         if num(r.get("code")) == 497 and "dictGet" in str(r.get("last_error_message") or ""):
-            hits.append(f"ACCESS_DENIED ×{int(num(r.get('value')) or 0)} asking for dictGet (tables with dictGet ALIAS columns)")
+            last = parse_dt(r.get("last_error_time"))
+            line = f"ACCESS_DENIED ×{int(num(r.get('value')) or 0)} since start asking for dictGet, last at {r.get('last_error_time')}"
+            if collected and last and (collected - last).total_seconds() > 86400:
+                history.append(line)
+            else:
+                hits.append(line + " (tables with dictGet ALIAS columns)")
+    if history and not hits:
+        add("info", "access", "an older dictGet access denial is still in system.errors (cumulative since start)",
+            "; ".join(history[:3]) + " — not raised in the last day; if reads of a dictGet ALIAS table failed then, see P-72", "HC-1.6/P-72")
     if hits:
         add("warning", "access", "objects that worked now fail an access check — consistent with a check tightened in a minor build",
             "; ".join(hits[:5]) + f" — server version {version}; compare the first failure time with the last upgrade (P-72)", "HC-1.6/P-72")
 
     # P-73 — deduplicated async inserts on SharedMergeTree.
+    # SharedMergeTree as analyse() decides it: the server's cloud_mode, else
+    # Shared* tables — the collection mode says nothing about the engine.
     settings = read_jsonl(first("system.settings_*.jsonl", base))
-    smt = any(r.get("name") == "cloud_mode" and str(r.get("value")) in ("1", "true") for r in settings)
+    smt = (any(r.get("name") == "cloud_mode" and str(r.get("value")) in ("1", "true") for r in settings)
+           or any(str(r.get("engine", "")).startswith("Shared") for r in read_jsonl(first("system.tables_*.jsonl", base))))
     ev = read_jsonl(first("system.events_*.jsonl", base))
     dup = sum(num(r.get("value")) or 0 for r in ev if r.get("event") == "DuplicatedAsyncInserts")
     total = sum(num(r.get("value")) or 0 for r in ev if r.get("event") == "AsyncInsertQuery")
-    if dup and (smt or detect_mode(base, inventory(base)) == "cloud"):
+    if dup and smt:
         add("info", "inserts", f"{int(dup)} async insert(s) deduplicated since start" + (f" (of {int(total)})" if total else ""),
             "system.events DuplicatedAsyncInserts — normal for client retries; if a TRUNCATE / DROP PARTITION ran shortly before and "
             "rows are missing, a replica's dedup cache may be stale (P-73)", "HC-7.10/P-73")
@@ -800,9 +816,13 @@ def cloud_patterns_checks(base: str, add) -> None:
         if d is not None and c >= 10 * (1 << 30) and c > d:  # 0 is measured: no data left at all
             who = f" on {host}" if host else ""
             e = elems.get(host)
-            add("warning", "cache", f"filesystem cache holds {human(c)}{who} — more than all {human(d)} of MergeTree data on the server",
+            # Information, not a warning: the cache also holds external S3
+            # data (s3() reads, S3 / Iceberg tables) that
+            # TotalBytesOfMergeTreeTables does not count.
+            add("info", "cache", f"filesystem cache holds {human(c)}{who} — more than all {human(d)} of MergeTree data on the server",
                 (f"{int(e):,} elements; " if e else "") + "system.metrics FilesystemCacheSize vs system.asynchronous_metrics "
-                "TotalBytesOfMergeTreeTables — entries for parts another replica removed are not evicted; cap max_elements, batch inserts (P-74)", "HC-4.11/P-74")
+                "TotalBytesOfMergeTreeTables — consistent with entries for parts another replica removed (P-74) unless external "
+                "S3 data is read through this cache; check that before capping max_elements", "HC-4.11/P-74")
             break
 
 

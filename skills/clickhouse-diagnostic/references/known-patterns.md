@@ -484,7 +484,7 @@ Language rule when you match a pattern: "the evidence is **consistent with** P-n
 ### P-74 The filesystem cache grows larger than the data — entries for parts another replica removed
 **You see:** `FilesystemCacheSize` larger than `TotalBytesOfMergeTreeTables` (HC-4.11), millions of `FilesystemCacheElements`, many tiny inserts, memory pressure or kernel reclaim on the pod that a restart does not fix.
 **Usually means:** on SharedMergeTree the replica that removes a part deletes its blobs, but the other replicas keep their cached copies; nothing evicts them until the cache's limits push them out.
-**Verify:** cache size against the active bytes on the cached disks (`system.parts` `bytes_on_disk`); `blob_storage_log` deletes split by host.
+**Verify:** first rule out external data — `s3()` reads and S3 / Iceberg tables are cached too and `TotalBytesOfMergeTreeTables` does not count them (`query_log_by_pattern` for `s3(` / `s3Cluster(`, `system.tables` engines); then cache size against the active bytes on the cached disks (`system.parts` `bytes_on_disk`) and `blob_storage_log` deletes split by host.
 **Fix / mitigation:** cap the cache's `max_elements` (and `max_size`) so dead entries are evicted; batch inserts to cut the part churn; escalate.
 **Not to be confused with:** a cache sized to be filled (it is full but smaller than the data); P-70 (the in-memory metadata cache of a Keeper-backed disk).
 **Public references:** docs → filesystem cache, `max_elements`.

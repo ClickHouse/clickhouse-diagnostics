@@ -85,7 +85,9 @@ func TestInspectBundle_FilesystemCacheDeadEntries(t *testing.T) {
 		}
 	}
 	out := runPrepassAZL(t, bundle(94))
-	for _, want := range []string{"P-74", "filesystem cache holds 87.54 GiB", "22.35 GiB of MergeTree data", "4,800,000 elements"} {
+	// Review: the cache also holds external S3 data that
+	// TotalBytesOfMergeTreeTables excludes — information, not a warning.
+	for _, want := range []string{"**info** (cache)", "P-74", "filesystem cache holds 87.54 GiB", "22.35 GiB of MergeTree data", "4,800,000 elements", "external"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("pre-pass lacks %q:\n%s", want, out)
 		}
@@ -119,5 +121,42 @@ func TestInspectBundle_AsyncInsertDedupHint(t *testing.T) {
 	}
 	if out := runPrepassAZL(t, map[string][]map[string]any{"system.events": {{"event": "DuplicatedAsyncInserts", "value": "0"}}}); strings.Contains(out, "P-73") {
 		t.Errorf("no deduplicated inserts, but P-73 is named:\n%s", out)
+	}
+}
+
+// Review: SharedMergeTree is cloud_mode = 1 or Shared* tables — never the
+// collection mode. A ReplicatedMergeTree server collected with -mode cloud
+// gets no P-73 hint; an onprem bundle with Shared tables and no settings does.
+func TestInspectBundle_AsyncInsertDedupNeedsSMT(t *testing.T) {
+	ev := []map[string]any{{"hostname": "h1", "event": "DuplicatedAsyncInserts", "value": "1200"}}
+	out := runPrepassAZL(t, map[string][]map[string]any{
+		"system.events": ev, "system.settings": {{"name": "cloud_mode", "value": "0"}},
+		"system.replicas_answered": {{"host_name": "h1", "answered": 1}}, // a cloud-layout bundle
+	})
+	if strings.Contains(out, "P-73") {
+		t.Errorf("cloud_mode = 0 got the SharedMergeTree hint:\n%s", out)
+	}
+	out = runPrepassAZL(t, map[string][]map[string]any{
+		"system.events": {{"event": "DuplicatedAsyncInserts", "value": "1200"}},
+		"system.tables": {{"database": "db", "name": "t", "engine": "SharedMergeTree"}},
+	})
+	if !strings.Contains(out, "P-73") {
+		t.Errorf("Shared* tables without settings got no hint:\n%s", out)
+	}
+}
+
+// Review: system.errors keeps its last message until a restart; an old
+// dictGet denial is history, not an object that "now fails".
+func TestInspectBundle_AccessCheckOldErrorIsHistory(t *testing.T) {
+	out := runPrepassAZL(t, map[string][]map[string]any{
+		"system.version": {{"version": "26.7.1.1", "collected_at": "2026-10-29 12:00:00"}},
+		"system.errors": {{"name": "ACCESS_DENIED", "code": 497, "value": "40", "last_error_time": "2026-10-20 09:00:00",
+			"last_error_message": "Not enough privileges. To execute this query, it's necessary to have the grant dictGet ON db.d2"}},
+	})
+	if strings.Contains(out, "now fail an access check") {
+		t.Errorf("a 9-day-old denial is reported as a current regression:\n%s", out)
+	}
+	if !strings.Contains(out, "last at 2026-10-20 09:00:00") {
+		t.Errorf("the old denial is not reported as history with its time:\n%s", out)
 	}
 }
