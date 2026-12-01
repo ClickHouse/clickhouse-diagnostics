@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "tool": "clickhouse-diagnostic",
-  "inputs_sha256": "508484a2c3dba0556e26eaab5c250637cd1ce038e58466ae2054bd9ff26eae2d",
+  "inputs_sha256": "3ef933b088e19545ddc56ba59d876506bfe1851110387de029599dc75558e618",
   "scope": [
     "Every statement sent to ClickHouse is a read-only SELECT (or EXPLAIN ESTIMATE in -dry-run), validated before sending (no ';', no DML/DDL keyword) and sent with readonly=1.",
     "Only tables of the system database are queried; no customer table is ever selected.",
@@ -225,6 +225,12 @@
           "table": "system.distributed_ddl_queue",
           "collectors": [
             "system.distributed_ddl_queue"
+          ]
+        },
+        {
+          "table": "system.distribution_queue",
+          "collectors": [
+            "system.distribution_queue"
           ]
         },
         {
@@ -1706,6 +1712,74 @@
           ]
         },
         {
+          "name": "system.distribution_queue",
+          "variants": [
+            {
+              "file": "queries.onprem/23.3.1.0/system.distribution_queue.sql",
+              "applies_from": "23.3.1.0",
+              "sha256": "1e755156c04f4f7c8136cfaa0543772b56a8e76341093df39a3c3a25f8eb2b13",
+              "tier": "essential",
+              "tables": [
+                "system.distribution_queue"
+              ],
+              "output_columns": [
+                {
+                  "name": "database",
+                  "class": "identifier"
+                },
+                {
+                  "name": "table",
+                  "class": "identifier"
+                },
+                {
+                  "name": "data_path",
+                  "class": "identifier"
+                },
+                {
+                  "name": "is_blocked",
+                  "class": "metadata"
+                },
+                {
+                  "name": "error_count",
+                  "class": "metadata"
+                },
+                {
+                  "name": "data_files",
+                  "class": "metadata"
+                },
+                {
+                  "name": "data_compressed_bytes",
+                  "class": "metadata"
+                },
+                {
+                  "name": "broken_data_files",
+                  "class": "metadata"
+                },
+                {
+                  "name": "broken_data_compressed_bytes",
+                  "class": "metadata"
+                },
+                {
+                  "name": "last_exception_code",
+                  "expr": "if(position(last_exception, 'Code: ') > 0, toUInt32OrZero(splitByNonAlpha(substring(last_exception, position(last_exception, 'Code: ') + 6))[1]), 0)",
+                  "class": "free_text"
+                },
+                {
+                  "name": "last_exception",
+                  "expr": "substring(last_exception, 1, 500)",
+                  "class": "free_text"
+                },
+                {
+                  "name": "last_exception_time",
+                  "expr": "if(last_exception_time > toDateTime(0), toString(last_exception_time), '')",
+                  "class": "metadata"
+                }
+              ],
+              "sql": "-- tier: essential\n-- The send queues of async Distributed inserts: one row per Distributed table\n-- and remote shard, the files waiting in that shard's directory on this node.\n-- A snapshot of in-memory counters — the server walks its table list and\n-- reads each queue's status, with no disk scan and no Keeper request\n-- (measured: 15 ms and 4 MiB with 60 000 tables and 10 000 queues).\n--\n-- What each column means (StorageDistributed's insert queue):\n--   last_exception  the last send failure; cleared by the next successful\n--                   send, so non-empty means this queue is failing now. Its\n--                   code names the cause — the column that decides the case.\n--   error_count     failed sends; never reset, only halved every 5 minutes\n--                   while files are being sent, so a queue that recovered\n--                   keeps its count — context, not a symptom.\n--   is_blocked      sends stopped by hand (SYSTEM STOP DISTRIBUTED SENDS).\n--   broken_data_files  files moved to broken/: their rows never reached the\n--                   shard; counted until someone removes them.\n--   data_files / data_compressed_bytes  waiting files; 0 between flushes on a\n--                   healthy queue.\n--\n-- No root file: last_exception_time arrived in 23.3, and with it this\n-- collector; older servers skip it. Not on cloud: inserts there are\n-- synchronous and there is no async queue to read.\nSELECT\n    database,\n    table,\n    data_path,\n    is_blocked,\n    error_count,\n    data_files,\n    data_compressed_bytes,\n    broken_data_files,\n    broken_data_compressed_bytes,\n    -- The number after \"Code: \", read without a regex: the first token.\n    if(position(last_exception, 'Code: ') > 0,\n       toUInt32OrZero(splitByNonAlpha(substring(last_exception, position(last_exception, 'Code: ') + 6))[1]),\n       0) AS last_exception_code,\n    substring(last_exception, 1, 500) AS last_exception,\n    if(last_exception_time > toDateTime(0), toString(last_exception_time), '') AS last_exception_time\nFROM system.distribution_queue\n-- Every state the alert reports sorts ahead of everything else, so the LIMIT\n-- drops none of them before a healthy queue: failing, then broken, then stopped with files waiting;\n-- then queues with files waiting or past failures, then idle ones.\nORDER BY last_exception != '' DESC, broken_data_files > 0 DESC, (is_blocked AND data_files > 0) DESC,\n         data_files > 0 DESC, error_count > 0 DESC, data_compressed_bytes DESC\nLIMIT 1000"
+            }
+          ]
+        },
+        {
           "name": "system.error_log_7_days",
           "variants": [
             {
@@ -1940,6 +2014,7 @@
             {
               "file": "queries.onprem/system.metric_log_7_days.sql",
               "applies_from": "22.8.0.0",
+              "applies_before": "24.1.1.0",
               "sha256": "2f479e6be5648f5fc1694e745a2e0d0632117a4faa32f5f77098d8c9de3ded5d",
               "tier": "essential",
               "tables": [
@@ -2072,6 +2147,177 @@
                 }
               ],
               "sql": "-- tier: essential\nSELECT\n    toStartOfHour(event_time)           AS time,\n    avg(CurrentMetric_BackgroundMergesAndMutationsPoolTask) AS avg_merge_pool_tasks,\n    max(CurrentMetric_BackgroundMergesAndMutationsPoolTask) AS max_merge_pool_tasks,\n    avg(CurrentMetric_BackgroundFetchesPoolTask)             AS avg_fetch_pool_tasks,\n    -- Pool saturation is the finding a fetch-lag escalation turned on: the fetch\n    -- pool at 16/16 and the schedule pool at 512/512 on every replica, read by\n    -- hand from this table. max() beside avg() so a pool pinned at its size for\n    -- the whole hour is told apart from one that touched it once. All four\n    -- CurrentMetric_* exist on 22.8; the sizes are background_*_pool_size\n    -- (system.settings below 23.3, system.server_settings from 23.3).\n    max(CurrentMetric_BackgroundFetchesPoolTask)             AS max_fetch_pool_tasks,\n    avg(CurrentMetric_BackgroundSchedulePoolTask)            AS avg_schedule_pool_tasks,\n    max(CurrentMetric_BackgroundSchedulePoolTask)            AS max_schedule_pool_tasks,\n    avg(CurrentMetric_BackgroundCommonPoolTask)              AS avg_common_pool_tasks,\n    max(CurrentMetric_BackgroundCommonPoolTask)              AS max_common_pool_tasks,\n    -- Same column set as the cloud file, where these are the max over\n    -- replicas of each replica's hourly average; one host, so they equal avg_*.\n    avg(CurrentMetric_BackgroundFetchesPoolTask)             AS max_replica_avg_fetch_pool_tasks,\n    avg(CurrentMetric_BackgroundSchedulePoolTask)            AS max_replica_avg_schedule_pool_tasks,\n    avg(CurrentMetric_BackgroundMergesAndMutationsPoolTask)  AS max_replica_avg_merge_pool_tasks,\n    avg(CurrentMetric_InterserverConnection)                 AS avg_interserver_connections,\n    sum(ProfileEvent_ZooKeeperTransactions)                  AS zk_transactions,\n    sum(ProfileEvent_ZooKeeperHardwareExceptions)            AS zk_hw_exceptions,\n    -- The dashboard's Keeper panel: user exceptions, the request latency\n    -- numerator and the session range. All exist on 22.8.\n    sum(ProfileEvent_ZooKeeperUserExceptions)                AS zk_user_exceptions,\n    sum(ProfileEvent_ZooKeeperWaitMicroseconds)              AS zk_wait_us,\n    min(CurrentMetric_ZooKeeperSession)                      AS zk_sessions_min,\n    max(CurrentMetric_ZooKeeperSession)                      AS zk_sessions_max,\n    -- Local-disk I/O, so \"is the disk the bottleneck?\" is answerable from the\n    -- bundle at all. A support case advised raising EBS throughput for slow\n    -- merges off a screenshot the customer happened to send, because nothing\n    -- here carried it. Every counter is summed over threads, so these are\n    -- totals, not device measurements: OSRead*/OSWrite* Bytes are what the\n    -- block device served (page cache excluded) — per covered second, the\n    -- hour's average traffic; the ReadBuffer*/WriteBuffer* pair is what\n    -- ClickHouse asked for, so the two show how much the cache absorbed;\n    -- Disk*ElapsedMicroseconds is thread time inside read/write calls, cache\n    -- hits included and overlapping calls added up, so never a throughput\n    -- denominator; OSIOWait is thread time blocked on storage, and per\n    -- covered second it is the average number of threads waiting. The OS\n    -- counters span every local volume: they say how busy the server's\n    -- storage is, not which volume.\n    --\n    -- Selected by regex rather than named: metric_log's column set moves\n    -- between versions and one absent name fails the whole collector with code\n    -- 47 — which is exactly how system.asynchronous_metrics broke on the 22.8\n    -- floor. COLUMNS() yields nothing for a counter this server lacks.\n    -- Measured cost on 226 663 rows (7 days): the collector reads 6.1 -> 13.0\n    -- MiB and the file grows 20.8 -> 28.8 KiB, with no measurable change in\n    -- wall time. No extra query and no extra round trip: the same scan, nine\n    -- more of ~1700 columns.\n    COLUMNS('^ProfileEvent_(ReadBufferFromFileDescriptorReadBytes|WriteBufferFromFileDescriptorWriteBytes|DiskReadElapsedMicroseconds|DiskWriteElapsedMicroseconds|OSRead(Bytes|Chars)|OSWrite(Bytes|Chars)|OSIOWaitMicroseconds)$') APPLY sum,\n    -- Raw coverage facts, no sampling interval assumed: metric_log's\n    -- collect_interval_milliseconds is configurable (1 s by default) and no\n    -- system table exposes it. The reader derives the interval from these —\n    -- an uninterrupted hour's span / (samples - 1) — so covered seconds are\n    -- samples x interval, and an hour with fewer samples than its span\n    -- implies missed some (downtime, a start: the first sample after a start\n    -- can carry a counter's accumulated total, measured 3.5e12 us of\n    -- OSIOWait in one sample). One sample alone cannot establish the interval.\n    count()                                                  AS metric_samples,\n    dateDiff('second', min(event_time), max(event_time))     AS span_s,\n    -- first/last sample of the hour, so a window's span is last − first\n    -- across buckets, gaps included (the keeper_xid_renewal_due check).\n    toString(min(event_time))                                AS first_sample,\n    toString(max(event_time))                                AS last_sample,\n    avg(CurrentMetric_MemoryTracking)                        AS avg_memory_tracking_bytes\nFROM system.metric_log\nWHERE event_time > now() - INTERVAL 7 DAY AND event_time <= now()\nGROUP BY time\nORDER BY time"
+            },
+            {
+              "file": "queries.onprem/24.1.1.0/system.metric_log_7_days.sql",
+              "applies_from": "24.1.1.0",
+              "sha256": "a275ae0a9b70a7e5b365cba812f99178c91b2650e66efcc9036459666d2c1389",
+              "tier": "essential",
+              "tables": [
+                "system.metric_log"
+              ],
+              "output_columns": [
+                {
+                  "name": "time",
+                  "expr": "toStartOfHour(event_time)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "avg_merge_pool_tasks",
+                  "expr": "avg(CurrentMetric_BackgroundMergesAndMutationsPoolTask)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "max_merge_pool_tasks",
+                  "expr": "max(CurrentMetric_BackgroundMergesAndMutationsPoolTask)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "avg_fetch_pool_tasks",
+                  "expr": "avg(CurrentMetric_BackgroundFetchesPoolTask)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "max_fetch_pool_tasks",
+                  "expr": "max(CurrentMetric_BackgroundFetchesPoolTask)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "avg_schedule_pool_tasks",
+                  "expr": "avg(CurrentMetric_BackgroundSchedulePoolTask)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "max_schedule_pool_tasks",
+                  "expr": "max(CurrentMetric_BackgroundSchedulePoolTask)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "avg_common_pool_tasks",
+                  "expr": "avg(CurrentMetric_BackgroundCommonPoolTask)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "max_common_pool_tasks",
+                  "expr": "max(CurrentMetric_BackgroundCommonPoolTask)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "max_replica_avg_fetch_pool_tasks",
+                  "expr": "avg(CurrentMetric_BackgroundFetchesPoolTask)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "max_replica_avg_schedule_pool_tasks",
+                  "expr": "avg(CurrentMetric_BackgroundSchedulePoolTask)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "max_replica_avg_merge_pool_tasks",
+                  "expr": "avg(CurrentMetric_BackgroundMergesAndMutationsPoolTask)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "avg_interserver_connections",
+                  "expr": "avg(CurrentMetric_InterserverConnection)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "zk_transactions",
+                  "expr": "sum(ProfileEvent_ZooKeeperTransactions)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "zk_hw_exceptions",
+                  "expr": "sum(ProfileEvent_ZooKeeperHardwareExceptions)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "zk_user_exceptions",
+                  "expr": "sum(ProfileEvent_ZooKeeperUserExceptions)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "zk_wait_us",
+                  "expr": "sum(ProfileEvent_ZooKeeperWaitMicroseconds)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "zk_sessions_min",
+                  "expr": "min(CurrentMetric_ZooKeeperSession)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "zk_sessions_max",
+                  "expr": "max(CurrentMetric_ZooKeeperSession)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "COLUMNS('^ProfileEvent_(ReadBufferFromFileDescriptorReadBytes|WriteBufferFromFileDescriptorWriteBytes|DiskReadElapsedMicroseconds|DiskWriteElapsedMicroseconds|OSRead(Bytes|Chars)|OSWrite(Bytes|Chars)|OSIOWaitMicroseconds)$') APPLY sum",
+                  "class": "metadata"
+                },
+                {
+                  "name": "max_distributed_files",
+                  "expr": "max(CurrentMetric_DistributedFilesToInsert)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "max_distributed_bytes",
+                  "expr": "max(CurrentMetric_DistributedBytesToInsert)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "max_broken_distributed_files",
+                  "expr": "max(CurrentMetric_BrokenDistributedFilesToInsert)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "max_broken_distributed_bytes",
+                  "expr": "max(CurrentMetric_BrokenDistributedBytesToInsert)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "distributed_send_failures",
+                  "expr": "sum(ProfileEvent_DistributedAsyncInsertionFailures)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "distributed_delayed_inserts",
+                  "expr": "sum(ProfileEvent_DistributedDelayedInserts)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "distributed_rejected_inserts",
+                  "expr": "sum(ProfileEvent_DistributedRejectedInserts)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "metric_samples",
+                  "expr": "count()",
+                  "class": "metadata"
+                },
+                {
+                  "name": "span_s",
+                  "expr": "dateDiff('second', min(event_time), max(event_time))",
+                  "class": "metadata"
+                },
+                {
+                  "name": "first_sample",
+                  "expr": "toString(min(event_time))",
+                  "class": "metadata"
+                },
+                {
+                  "name": "last_sample",
+                  "expr": "toString(max(event_time))",
+                  "class": "metadata"
+                },
+                {
+                  "name": "avg_memory_tracking_bytes",
+                  "expr": "avg(CurrentMetric_MemoryTracking)",
+                  "class": "metadata"
+                }
+              ],
+              "sql": "-- tier: essential\nSELECT\n    toStartOfHour(event_time)           AS time,\n    avg(CurrentMetric_BackgroundMergesAndMutationsPoolTask) AS avg_merge_pool_tasks,\n    max(CurrentMetric_BackgroundMergesAndMutationsPoolTask) AS max_merge_pool_tasks,\n    avg(CurrentMetric_BackgroundFetchesPoolTask)             AS avg_fetch_pool_tasks,\n    -- Pool saturation is the finding a fetch-lag escalation turned on: the fetch\n    -- pool at 16/16 and the schedule pool at 512/512 on every replica, read by\n    -- hand from this table. max() beside avg() so a pool pinned at its size for\n    -- the whole hour is told apart from one that touched it once. All four\n    -- CurrentMetric_* exist on 22.8; the sizes are background_*_pool_size\n    -- (system.settings below 23.3, system.server_settings from 23.3).\n    max(CurrentMetric_BackgroundFetchesPoolTask)             AS max_fetch_pool_tasks,\n    avg(CurrentMetric_BackgroundSchedulePoolTask)            AS avg_schedule_pool_tasks,\n    max(CurrentMetric_BackgroundSchedulePoolTask)            AS max_schedule_pool_tasks,\n    avg(CurrentMetric_BackgroundCommonPoolTask)              AS avg_common_pool_tasks,\n    max(CurrentMetric_BackgroundCommonPoolTask)              AS max_common_pool_tasks,\n    -- Same column set as the cloud file, where these are the max over\n    -- replicas of each replica's hourly average; one host, so they equal avg_*.\n    avg(CurrentMetric_BackgroundFetchesPoolTask)             AS max_replica_avg_fetch_pool_tasks,\n    avg(CurrentMetric_BackgroundSchedulePoolTask)            AS max_replica_avg_schedule_pool_tasks,\n    avg(CurrentMetric_BackgroundMergesAndMutationsPoolTask)  AS max_replica_avg_merge_pool_tasks,\n    avg(CurrentMetric_InterserverConnection)                 AS avg_interserver_connections,\n    sum(ProfileEvent_ZooKeeperTransactions)                  AS zk_transactions,\n    sum(ProfileEvent_ZooKeeperHardwareExceptions)            AS zk_hw_exceptions,\n    -- The dashboard's Keeper panel: user exceptions, the request latency\n    -- numerator and the session range. All exist on 22.8.\n    sum(ProfileEvent_ZooKeeperUserExceptions)                AS zk_user_exceptions,\n    sum(ProfileEvent_ZooKeeperWaitMicroseconds)              AS zk_wait_us,\n    min(CurrentMetric_ZooKeeperSession)                      AS zk_sessions_min,\n    max(CurrentMetric_ZooKeeperSession)                      AS zk_sessions_max,\n    -- Local-disk I/O, so \"is the disk the bottleneck?\" is answerable from the\n    -- bundle at all. A support case advised raising EBS throughput for slow\n    -- merges off a screenshot the customer happened to send, because nothing\n    -- here carried it. Every counter is summed over threads, so these are\n    -- totals, not device measurements: OSRead*/OSWrite* Bytes are what the\n    -- block device served (page cache excluded) — per covered second, the\n    -- hour's average traffic; the ReadBuffer*/WriteBuffer* pair is what\n    -- ClickHouse asked for, so the two show how much the cache absorbed;\n    -- Disk*ElapsedMicroseconds is thread time inside read/write calls, cache\n    -- hits included and overlapping calls added up, so never a throughput\n    -- denominator; OSIOWait is thread time blocked on storage, and per\n    -- covered second it is the average number of threads waiting. The OS\n    -- counters span every local volume: they say how busy the server's\n    -- storage is, not which volume.\n    --\n    -- Selected by regex rather than named: metric_log's column set moves\n    -- between versions and one absent name fails the whole collector with code\n    -- 47 — which is exactly how system.asynchronous_metrics broke on the 22.8\n    -- floor. COLUMNS() yields nothing for a counter this server lacks.\n    -- Measured cost on 226 663 rows (7 days): the collector reads 6.1 -> 13.0\n    -- MiB and the file grows 20.8 -> 28.8 KiB, with no measurable change in\n    -- wall time. No extra query and no extra round trip: the same scan, nine\n    -- more of ~1700 columns.\n    COLUMNS('^ProfileEvent_(ReadBufferFromFileDescriptorReadBytes|WriteBufferFromFileDescriptorWriteBytes|DiskReadElapsedMicroseconds|DiskWriteElapsedMicroseconds|OSRead(Bytes|Chars)|OSWrite(Bytes|Chars)|OSIOWaitMicroseconds)$') APPLY sum,\n    -- Raw coverage facts, no sampling interval assumed: metric_log's\n    -- collect_interval_milliseconds is configurable (1 s by default) and no\n    -- system table exposes it. The reader derives the interval from these —\n    -- an uninterrupted hour's span / (samples - 1) — so covered seconds are\n    -- samples x interval, and an hour with fewer samples than its span\n    -- implies missed some (downtime, a start: the first sample after a start\n    -- can carry a counter's accumulated total, measured 3.5e12 us of\n    -- OSIOWait in one sample). One sample alone cannot establish the interval.\n    -- Async Distributed inserts, hour by hour: the queue snapshot\n    -- (system.distribution_queue) says what is stuck now, these say since when\n    -- and whether it is growing — and keep an incident that has already\n    -- cleared. Files/bytes are the hour's maximum waiting on this node; the\n    -- events are totals: failed background sends, and inserts delayed or\n    -- refused (574) by the table's bytes_to_delay_insert / bytes_to_throw_insert.\n    -- Named, not matched by a pattern: DistributedBytesToInsert and\n    -- BrokenDistributedBytesToInsert arrived in 23.5 and\n    -- DistributedAsyncInsertionFailures in 24.1, which is why this is the 24.1\n    -- rung. Measured on 405 000 rows: +1 ms and +0.4 MiB over the root scan.\n    max(CurrentMetric_DistributedFilesToInsert)              AS max_distributed_files,\n    max(CurrentMetric_DistributedBytesToInsert)              AS max_distributed_bytes,\n    max(CurrentMetric_BrokenDistributedFilesToInsert)        AS max_broken_distributed_files,\n    max(CurrentMetric_BrokenDistributedBytesToInsert)        AS max_broken_distributed_bytes,\n    sum(ProfileEvent_DistributedAsyncInsertionFailures)      AS distributed_send_failures,\n    sum(ProfileEvent_DistributedDelayedInserts)              AS distributed_delayed_inserts,\n    sum(ProfileEvent_DistributedRejectedInserts)             AS distributed_rejected_inserts,\n    count()                                                  AS metric_samples,\n    dateDiff('second', min(event_time), max(event_time))     AS span_s,\n    -- first/last sample of the hour, so a window's span is last − first\n    -- across buckets, gaps included (the keeper_xid_renewal_due check).\n    toString(min(event_time))                                AS first_sample,\n    toString(max(event_time))                                AS last_sample,\n    avg(CurrentMetric_MemoryTracking)                        AS avg_memory_tracking_bytes\nFROM system.metric_log\nWHERE event_time > now() - INTERVAL 7 DAY AND event_time <= now()\nGROUP BY time\nORDER BY time"
             }
           ]
         },
@@ -3028,7 +3274,7 @@
             {
               "file": "queries.onprem/system.query_log_exceptions_1_day.sql",
               "applies_from": "22.8.0.0",
-              "sha256": "475004f8a4e5235c8dc3f5b8016f3919fbfe27fc5558116bd4dd68303af2a078",
+              "sha256": "1c7c4a255882458d7f813330dc181e04dc07ee9f118dc81f04036f75cf604503",
               "tier": "essential",
               "tables": [
                 "system.query_log"
@@ -3053,12 +3299,17 @@
                   "class": "metadata"
                 },
                 {
+                  "name": "catalog_state_timeouts",
+                  "expr": "countIf(ql.exception LIKE '%is not finished on % of % hosts%')",
+                  "class": "metadata"
+                },
+                {
                   "name": "exception",
                   "expr": "any(exception)",
                   "class": "free_text"
                 }
               ],
-              "sql": "-- tier: essential\n-- Failed queries per hour and error code, counted once per query.\n-- query_log_details_7_days repeats a query once per table it touched (LEFT\n-- ARRAY JOIN tables), so a count read off it is either doubled or, de-\n-- duplicated, merges two executions of one pattern on different tables;\n-- the exception alerts (high_exception_rate, keeper_exception_spike,\n-- too_many_simultaneous_queries) read this exact count instead. Only failed\n-- rows are read; one day covers their 24-hour look-back.\nSELECT\n    toStartOfHour(event_time)  AS time,\n    type,\n    exception_code,\n    count()                    AS count,\n    any(exception)             AS exception\nFROM system.query_log\nWHERE event_time > now() - INTERVAL 1 DAY AND event_time <= now()\n  AND exception_code != 0\nGROUP BY time, type, exception_code\nORDER BY time, exception_code"
+              "sql": "-- tier: essential\n-- Failed queries per hour and error code, counted once per query.\n-- query_log_details_7_days repeats a query once per table it touched (LEFT\n-- ARRAY JOIN tables), so a count read off it is either doubled or, de-\n-- duplicated, merges two executions of one pattern on different tables;\n-- the exception alerts (high_exception_rate, keeper_exception_spike,\n-- too_many_simultaneous_queries) read this exact count instead. Only failed\n-- rows are read; one day covers their 24-hour look-back.\nSELECT\n    toStartOfHour(event_time)  AS time,\n    type,\n    exception_code,\n    count()                    AS count,\n    -- DDL that timed out waiting for a replica to apply the replicated\n    -- catalog state (P-71): counted exactly, not inferred from the sample.\n    -- ql.exception, not exception: that name is the any() alias below.\n    countIf(ql.exception LIKE '%is not finished on % of % hosts%') AS catalog_state_timeouts,\n    any(exception)             AS exception\nFROM system.query_log AS ql\nWHERE event_time > now() - INTERVAL 1 DAY AND event_time <= now()\n  AND exception_code != 0\nGROUP BY time, type, exception_code\nORDER BY time, exception_code"
             }
           ]
         },
@@ -7625,7 +7876,7 @@
             {
               "file": "queries.cloud/system.query_log_exceptions_1_day.sql",
               "applies_from": "22.8.0.0",
-              "sha256": "2169291382db948122cde7db6f874e52054ec4f20fa5fa5502324d92e9deb20d",
+              "sha256": "9d334c5107e95fff884ef524fa82e96ac5ee9ef9c95e477ad478b338b7ce3c06",
               "tier": "essential",
               "tables": [
                 "system.query_log"
@@ -7650,12 +7901,17 @@
                   "class": "metadata"
                 },
                 {
+                  "name": "catalog_state_timeouts",
+                  "expr": "countIf(ql.exception LIKE '%is not finished on % of % hosts%')",
+                  "class": "metadata"
+                },
+                {
                   "name": "exception",
                   "expr": "any(exception)",
                   "class": "free_text"
                 }
               ],
-              "sql": "-- tier: essential\n-- Failed queries per hour and error code, counted once per query.\n-- query_log_details_7_days repeats a query once per table it touched (LEFT\n-- ARRAY JOIN tables), so a count read off it is either doubled or, de-\n-- duplicated, merges two executions of one pattern on different tables;\n-- the exception alerts (high_exception_rate, keeper_exception_spike,\n-- too_many_simultaneous_queries) read this exact count instead. Only failed\n-- rows are read; one day covers their 24-hour look-back.\nSELECT\n    toStartOfHour(event_time)  AS time,\n    type,\n    exception_code,\n    count()                    AS count,\n    any(exception)             AS exception\nFROM clusterAllReplicas(default, system.query_log)\nWHERE event_time > now() - INTERVAL 1 DAY AND event_time <= now()\n  AND exception_code != 0\nGROUP BY time, type, exception_code\nORDER BY time, exception_code"
+              "sql": "-- tier: essential\n-- Failed queries per hour and error code, counted once per query.\n-- query_log_details_7_days repeats a query once per table it touched (LEFT\n-- ARRAY JOIN tables), so a count read off it is either doubled or, de-\n-- duplicated, merges two executions of one pattern on different tables;\n-- the exception alerts (high_exception_rate, keeper_exception_spike,\n-- too_many_simultaneous_queries) read this exact count instead. Only failed\n-- rows are read; one day covers their 24-hour look-back.\nSELECT\n    toStartOfHour(event_time)  AS time,\n    type,\n    exception_code,\n    count()                    AS count,\n    -- DDL that timed out waiting for a replica to apply the replicated\n    -- catalog state (P-71): counted exactly, not inferred from the sample.\n    -- ql.exception, not exception: that name is the any() alias below.\n    countIf(ql.exception LIKE '%is not finished on % of % hosts%') AS catalog_state_timeouts,\n    any(exception)             AS exception\nFROM clusterAllReplicas(default, system.query_log) AS ql\nWHERE event_time > now() - INTERVAL 1 DAY AND event_time <= now()\n  AND exception_code != 0\nGROUP BY time, type, exception_code\nORDER BY time, exception_code"
             }
           ]
         },
@@ -9439,6 +9695,12 @@
           ]
         },
         {
+          "table": "system.distribution_queue",
+          "collectors": [
+            "system.distribution_queue"
+          ]
+        },
+        {
           "table": "system.error_log",
           "collectors": [
             "system.error_log_7_days"
@@ -10897,6 +11159,77 @@
           ]
         },
         {
+          "name": "system.distribution_queue",
+          "variants": [
+            {
+              "file": "queries.gov/23.3.1.0/system.distribution_queue.sql",
+              "applies_from": "23.3.1.0",
+              "sha256": "17fc94429e6fbfb8bb971c0ef9ddba6a365e6e55f85c991df7dde258e902f37f",
+              "tier": "essential",
+              "tables": [
+                "system.distribution_queue"
+              ],
+              "output_columns": [
+                {
+                  "name": "database",
+                  "expr": "hex(SHA256(concat(database, '%salt%')))",
+                  "class": "hashed"
+                },
+                {
+                  "name": "table",
+                  "expr": "hex(SHA256(concat(table, '%salt%')))",
+                  "class": "hashed"
+                },
+                {
+                  "name": "data_path",
+                  "expr": "hex(SHA256(concat(data_path, '%salt%')))",
+                  "class": "hashed"
+                },
+                {
+                  "name": "is_blocked",
+                  "class": "metadata"
+                },
+                {
+                  "name": "error_count",
+                  "class": "metadata"
+                },
+                {
+                  "name": "data_files",
+                  "class": "metadata"
+                },
+                {
+                  "name": "data_compressed_bytes",
+                  "class": "metadata"
+                },
+                {
+                  "name": "broken_data_files",
+                  "class": "metadata"
+                },
+                {
+                  "name": "broken_data_compressed_bytes",
+                  "class": "metadata"
+                },
+                {
+                  "name": "last_exception_code",
+                  "expr": "if(position(last_exception, 'Code: ') > 0, toUInt32OrZero(splitByNonAlpha(substring(last_exception, position(last_exception, 'Code: ') + 6))[1]), 0)",
+                  "class": "free_text"
+                },
+                {
+                  "name": "has_exception",
+                  "expr": "last_exception != ''",
+                  "class": "metadata"
+                },
+                {
+                  "name": "last_exception_time",
+                  "expr": "if(last_exception_time > toDateTime(0), toString(last_exception_time), '')",
+                  "class": "metadata"
+                }
+              ],
+              "sql": "-- tier: essential\n-- The send queues of async Distributed inserts (see the onprem file for what\n-- each column means). No root file: last_exception_time arrived in 23.3.\n--\n-- Redacted (gov) variant: database and table are hashed with the same salt as\n-- system.tables, so a row joins to the hashed table list; data_path embeds the\n-- table and, for old-style directories, the shard's host and user, so it is\n-- hashed too. The exception text is not collected — it names paths and hosts —\n-- but its code is, with has_exception: the code alone names the cause.\nSELECT\n    hex(SHA256(concat(database, '%salt%')))  AS database,\n    hex(SHA256(concat(table, '%salt%')))     AS table,\n    hex(SHA256(concat(data_path, '%salt%'))) AS data_path,\n    is_blocked,\n    error_count,\n    data_files,\n    data_compressed_bytes,\n    broken_data_files,\n    broken_data_compressed_bytes,\n    if(position(last_exception, 'Code: ') > 0,\n       toUInt32OrZero(splitByNonAlpha(substring(last_exception, position(last_exception, 'Code: ') + 6))[1]),\n       0) AS last_exception_code,\n    last_exception != '' AS has_exception,\n    if(last_exception_time > toDateTime(0), toString(last_exception_time), '') AS last_exception_time\nFROM system.distribution_queue\n-- Every state the alert reports sorts ahead of everything else, so the LIMIT\n-- drops none of them before a healthy queue: failing, then broken, then stopped with files waiting;\n-- then queues with files waiting or past failures, then idle ones.\nORDER BY has_exception DESC, broken_data_files > 0 DESC, (is_blocked AND data_files > 0) DESC,\n         data_files > 0 DESC, error_count > 0 DESC, data_compressed_bytes DESC\nLIMIT 1000"
+            }
+          ]
+        },
+        {
           "name": "system.error_log_7_days",
           "variants": [
             {
@@ -11135,6 +11468,7 @@
             {
               "file": "queries.gov/system.metric_log_7_days.sql",
               "applies_from": "22.8.0.0",
+              "applies_before": "24.1.1.0",
               "sha256": "fa1ac3a2d824b3051c157b14d19ad93f572aa545ffbc7f408a4b249d759d689b",
               "tier": "essential",
               "tables": [
@@ -11247,6 +11581,157 @@
                 }
               ],
               "sql": "-- tier: essential\nSELECT\n    toStartOfHour(event_time)           AS time,\n    avg(CurrentMetric_BackgroundMergesAndMutationsPoolTask) AS avg_merge_pool_tasks,\n    max(CurrentMetric_BackgroundMergesAndMutationsPoolTask) AS max_merge_pool_tasks,\n    avg(CurrentMetric_BackgroundFetchesPoolTask)             AS avg_fetch_pool_tasks,\n    -- Pool saturation is the finding a fetch-lag escalation turned on: the fetch\n    -- pool at 16/16 and the schedule pool at 512/512 on every replica, read by\n    -- hand from this table. max() beside avg() so a pool pinned at its size for\n    -- the whole hour is told apart from one that touched it once. All four\n    -- CurrentMetric_* exist on 22.8; the sizes are background_*_pool_size\n    -- (system.settings below 23.3, system.server_settings from 23.3).\n    max(CurrentMetric_BackgroundFetchesPoolTask)             AS max_fetch_pool_tasks,\n    avg(CurrentMetric_BackgroundSchedulePoolTask)            AS avg_schedule_pool_tasks,\n    max(CurrentMetric_BackgroundSchedulePoolTask)            AS max_schedule_pool_tasks,\n    avg(CurrentMetric_BackgroundCommonPoolTask)              AS avg_common_pool_tasks,\n    max(CurrentMetric_BackgroundCommonPoolTask)              AS max_common_pool_tasks,\n    -- Same column set as the cloud file, where these are the max over\n    -- replicas of each replica's hourly average; one host, so they equal avg_*.\n    avg(CurrentMetric_BackgroundFetchesPoolTask)             AS max_replica_avg_fetch_pool_tasks,\n    avg(CurrentMetric_BackgroundSchedulePoolTask)            AS max_replica_avg_schedule_pool_tasks,\n    avg(CurrentMetric_BackgroundMergesAndMutationsPoolTask)  AS max_replica_avg_merge_pool_tasks,\n    avg(CurrentMetric_InterserverConnection)                 AS avg_interserver_connections,\n    sum(ProfileEvent_ZooKeeperTransactions)                  AS zk_transactions,\n    sum(ProfileEvent_ZooKeeperHardwareExceptions)            AS zk_hw_exceptions,\n    -- Local-disk I/O, so \"is the disk the bottleneck?\" is answerable from the\n    -- bundle at all. A support case advised raising EBS throughput for slow\n    -- merges off a screenshot the customer happened to send, because nothing\n    -- here carried it. Every counter is summed over threads, so these are\n    -- totals, not device measurements: OSRead*/OSWrite* Bytes are what the\n    -- block device served (page cache excluded) — per covered second, the\n    -- hour's average traffic; the ReadBuffer*/WriteBuffer* pair is what\n    -- ClickHouse asked for, so the two show how much the cache absorbed;\n    -- Disk*ElapsedMicroseconds is thread time inside read/write calls, cache\n    -- hits included and overlapping calls added up, so never a throughput\n    -- denominator; OSIOWait is thread time blocked on storage, and per\n    -- covered second it is the average number of threads waiting. The OS\n    -- counters span every local volume: they say how busy the server's\n    -- storage is, not which volume.\n    --\n    -- Selected by regex rather than named: metric_log's column set moves\n    -- between versions and one absent name fails the whole collector with code\n    -- 47 — which is exactly how system.asynchronous_metrics broke on the 22.8\n    -- floor. COLUMNS() yields nothing for a counter this server lacks.\n    -- Measured cost on 226 663 rows (7 days): the collector reads 6.1 -> 13.0\n    -- MiB and the file grows 20.8 -> 28.8 KiB, with no measurable change in\n    -- wall time. No extra query and no extra round trip: the same scan, nine\n    -- more of ~1700 columns.\n    COLUMNS('^ProfileEvent_(ReadBufferFromFileDescriptorReadBytes|WriteBufferFromFileDescriptorWriteBytes|DiskReadElapsedMicroseconds|DiskWriteElapsedMicroseconds|OSRead(Bytes|Chars)|OSWrite(Bytes|Chars)|OSIOWaitMicroseconds)$') APPLY sum,\n    -- Raw coverage facts, no sampling interval assumed: metric_log's\n    -- collect_interval_milliseconds is configurable (1 s by default) and no\n    -- system table exposes it. The reader derives the interval from these —\n    -- an uninterrupted hour's span / (samples - 1) — so covered seconds are\n    -- samples x interval, and an hour with fewer samples than its span\n    -- implies missed some (downtime, a start: the first sample after a start\n    -- can carry a counter's accumulated total, measured 3.5e12 us of\n    -- OSIOWait in one sample). One sample alone cannot establish the interval.\n    count()                                                  AS metric_samples,\n    dateDiff('second', min(event_time), max(event_time))     AS span_s,\n    -- first/last sample of the hour, so a window's span is last − first\n    -- across buckets, gaps included (the keeper_xid_renewal_due check).\n    toString(min(event_time))                                AS first_sample,\n    toString(max(event_time))                                AS last_sample,\n    avg(CurrentMetric_MemoryTracking)                        AS avg_memory_tracking_bytes\nFROM system.metric_log\nWHERE event_time > now() - INTERVAL 7 DAY AND event_time <= now()\nGROUP BY time\nORDER BY time"
+            },
+            {
+              "file": "queries.gov/24.1.1.0/system.metric_log_7_days.sql",
+              "applies_from": "24.1.1.0",
+              "sha256": "0c6d7b2306b0779cc4abf16d4d23c8523fb79b264cc9323c03a13e7a86d90ef6",
+              "tier": "essential",
+              "tables": [
+                "system.metric_log"
+              ],
+              "output_columns": [
+                {
+                  "name": "time",
+                  "expr": "toStartOfHour(event_time)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "avg_merge_pool_tasks",
+                  "expr": "avg(CurrentMetric_BackgroundMergesAndMutationsPoolTask)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "max_merge_pool_tasks",
+                  "expr": "max(CurrentMetric_BackgroundMergesAndMutationsPoolTask)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "avg_fetch_pool_tasks",
+                  "expr": "avg(CurrentMetric_BackgroundFetchesPoolTask)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "max_fetch_pool_tasks",
+                  "expr": "max(CurrentMetric_BackgroundFetchesPoolTask)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "avg_schedule_pool_tasks",
+                  "expr": "avg(CurrentMetric_BackgroundSchedulePoolTask)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "max_schedule_pool_tasks",
+                  "expr": "max(CurrentMetric_BackgroundSchedulePoolTask)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "avg_common_pool_tasks",
+                  "expr": "avg(CurrentMetric_BackgroundCommonPoolTask)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "max_common_pool_tasks",
+                  "expr": "max(CurrentMetric_BackgroundCommonPoolTask)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "max_replica_avg_fetch_pool_tasks",
+                  "expr": "avg(CurrentMetric_BackgroundFetchesPoolTask)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "max_replica_avg_schedule_pool_tasks",
+                  "expr": "avg(CurrentMetric_BackgroundSchedulePoolTask)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "max_replica_avg_merge_pool_tasks",
+                  "expr": "avg(CurrentMetric_BackgroundMergesAndMutationsPoolTask)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "avg_interserver_connections",
+                  "expr": "avg(CurrentMetric_InterserverConnection)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "zk_transactions",
+                  "expr": "sum(ProfileEvent_ZooKeeperTransactions)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "zk_hw_exceptions",
+                  "expr": "sum(ProfileEvent_ZooKeeperHardwareExceptions)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "COLUMNS('^ProfileEvent_(ReadBufferFromFileDescriptorReadBytes|WriteBufferFromFileDescriptorWriteBytes|DiskReadElapsedMicroseconds|DiskWriteElapsedMicroseconds|OSRead(Bytes|Chars)|OSWrite(Bytes|Chars)|OSIOWaitMicroseconds)$') APPLY sum",
+                  "class": "metadata"
+                },
+                {
+                  "name": "max_distributed_files",
+                  "expr": "max(CurrentMetric_DistributedFilesToInsert)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "max_distributed_bytes",
+                  "expr": "max(CurrentMetric_DistributedBytesToInsert)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "max_broken_distributed_files",
+                  "expr": "max(CurrentMetric_BrokenDistributedFilesToInsert)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "max_broken_distributed_bytes",
+                  "expr": "max(CurrentMetric_BrokenDistributedBytesToInsert)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "distributed_send_failures",
+                  "expr": "sum(ProfileEvent_DistributedAsyncInsertionFailures)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "distributed_delayed_inserts",
+                  "expr": "sum(ProfileEvent_DistributedDelayedInserts)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "distributed_rejected_inserts",
+                  "expr": "sum(ProfileEvent_DistributedRejectedInserts)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "metric_samples",
+                  "expr": "count()",
+                  "class": "metadata"
+                },
+                {
+                  "name": "span_s",
+                  "expr": "dateDiff('second', min(event_time), max(event_time))",
+                  "class": "metadata"
+                },
+                {
+                  "name": "first_sample",
+                  "expr": "toString(min(event_time))",
+                  "class": "metadata"
+                },
+                {
+                  "name": "last_sample",
+                  "expr": "toString(max(event_time))",
+                  "class": "metadata"
+                },
+                {
+                  "name": "avg_memory_tracking_bytes",
+                  "expr": "avg(CurrentMetric_MemoryTracking)",
+                  "class": "metadata"
+                }
+              ],
+              "sql": "-- tier: essential\nSELECT\n    toStartOfHour(event_time)           AS time,\n    avg(CurrentMetric_BackgroundMergesAndMutationsPoolTask) AS avg_merge_pool_tasks,\n    max(CurrentMetric_BackgroundMergesAndMutationsPoolTask) AS max_merge_pool_tasks,\n    avg(CurrentMetric_BackgroundFetchesPoolTask)             AS avg_fetch_pool_tasks,\n    -- Pool saturation is the finding a fetch-lag escalation turned on: the fetch\n    -- pool at 16/16 and the schedule pool at 512/512 on every replica, read by\n    -- hand from this table. max() beside avg() so a pool pinned at its size for\n    -- the whole hour is told apart from one that touched it once. All four\n    -- CurrentMetric_* exist on 22.8; the sizes are background_*_pool_size\n    -- (system.settings below 23.3, system.server_settings from 23.3).\n    max(CurrentMetric_BackgroundFetchesPoolTask)             AS max_fetch_pool_tasks,\n    avg(CurrentMetric_BackgroundSchedulePoolTask)            AS avg_schedule_pool_tasks,\n    max(CurrentMetric_BackgroundSchedulePoolTask)            AS max_schedule_pool_tasks,\n    avg(CurrentMetric_BackgroundCommonPoolTask)              AS avg_common_pool_tasks,\n    max(CurrentMetric_BackgroundCommonPoolTask)              AS max_common_pool_tasks,\n    -- Same column set as the cloud file, where these are the max over\n    -- replicas of each replica's hourly average; one host, so they equal avg_*.\n    avg(CurrentMetric_BackgroundFetchesPoolTask)             AS max_replica_avg_fetch_pool_tasks,\n    avg(CurrentMetric_BackgroundSchedulePoolTask)            AS max_replica_avg_schedule_pool_tasks,\n    avg(CurrentMetric_BackgroundMergesAndMutationsPoolTask)  AS max_replica_avg_merge_pool_tasks,\n    avg(CurrentMetric_InterserverConnection)                 AS avg_interserver_connections,\n    sum(ProfileEvent_ZooKeeperTransactions)                  AS zk_transactions,\n    sum(ProfileEvent_ZooKeeperHardwareExceptions)            AS zk_hw_exceptions,\n    -- Local-disk I/O, so \"is the disk the bottleneck?\" is answerable from the\n    -- bundle at all. A support case advised raising EBS throughput for slow\n    -- merges off a screenshot the customer happened to send, because nothing\n    -- here carried it. Every counter is summed over threads, so these are\n    -- totals, not device measurements: OSRead*/OSWrite* Bytes are what the\n    -- block device served (page cache excluded) — per covered second, the\n    -- hour's average traffic; the ReadBuffer*/WriteBuffer* pair is what\n    -- ClickHouse asked for, so the two show how much the cache absorbed;\n    -- Disk*ElapsedMicroseconds is thread time inside read/write calls, cache\n    -- hits included and overlapping calls added up, so never a throughput\n    -- denominator; OSIOWait is thread time blocked on storage, and per\n    -- covered second it is the average number of threads waiting. The OS\n    -- counters span every local volume: they say how busy the server's\n    -- storage is, not which volume.\n    --\n    -- Selected by regex rather than named: metric_log's column set moves\n    -- between versions and one absent name fails the whole collector with code\n    -- 47 — which is exactly how system.asynchronous_metrics broke on the 22.8\n    -- floor. COLUMNS() yields nothing for a counter this server lacks.\n    -- Measured cost on 226 663 rows (7 days): the collector reads 6.1 -> 13.0\n    -- MiB and the file grows 20.8 -> 28.8 KiB, with no measurable change in\n    -- wall time. No extra query and no extra round trip: the same scan, nine\n    -- more of ~1700 columns.\n    COLUMNS('^ProfileEvent_(ReadBufferFromFileDescriptorReadBytes|WriteBufferFromFileDescriptorWriteBytes|DiskReadElapsedMicroseconds|DiskWriteElapsedMicroseconds|OSRead(Bytes|Chars)|OSWrite(Bytes|Chars)|OSIOWaitMicroseconds)$') APPLY sum,\n    -- Raw coverage facts, no sampling interval assumed: metric_log's\n    -- collect_interval_milliseconds is configurable (1 s by default) and no\n    -- system table exposes it. The reader derives the interval from these —\n    -- an uninterrupted hour's span / (samples - 1) — so covered seconds are\n    -- samples x interval, and an hour with fewer samples than its span\n    -- implies missed some (downtime, a start: the first sample after a start\n    -- can carry a counter's accumulated total, measured 3.5e12 us of\n    -- OSIOWait in one sample). One sample alone cannot establish the interval.\n    -- Async Distributed inserts, hour by hour: the queue snapshot\n    -- (system.distribution_queue) says what is stuck now, these say since when\n    -- and whether it is growing — and keep an incident that has already\n    -- cleared. Files/bytes are the hour's maximum waiting on this node; the\n    -- events are totals: failed background sends, and inserts delayed or\n    -- refused (574) by the table's bytes_to_delay_insert / bytes_to_throw_insert.\n    -- Named, not matched by a pattern: DistributedBytesToInsert and\n    -- BrokenDistributedBytesToInsert arrived in 23.5 and\n    -- DistributedAsyncInsertionFailures in 24.1, which is why this is the 24.1\n    -- rung. Measured on 405 000 rows: +1 ms and +0.4 MiB over the root scan.\n    max(CurrentMetric_DistributedFilesToInsert)              AS max_distributed_files,\n    max(CurrentMetric_DistributedBytesToInsert)              AS max_distributed_bytes,\n    max(CurrentMetric_BrokenDistributedFilesToInsert)        AS max_broken_distributed_files,\n    max(CurrentMetric_BrokenDistributedBytesToInsert)        AS max_broken_distributed_bytes,\n    sum(ProfileEvent_DistributedAsyncInsertionFailures)      AS distributed_send_failures,\n    sum(ProfileEvent_DistributedDelayedInserts)              AS distributed_delayed_inserts,\n    sum(ProfileEvent_DistributedRejectedInserts)             AS distributed_rejected_inserts,\n    count()                                                  AS metric_samples,\n    dateDiff('second', min(event_time), max(event_time))     AS span_s,\n    -- first/last sample of the hour, so a window's span is last − first\n    -- across buckets, gaps included (the keeper_xid_renewal_due check).\n    toString(min(event_time))                                AS first_sample,\n    toString(max(event_time))                                AS last_sample,\n    avg(CurrentMetric_MemoryTracking)                        AS avg_memory_tracking_bytes\nFROM system.metric_log\nWHERE event_time > now() - INTERVAL 7 DAY AND event_time <= now()\nGROUP BY time\nORDER BY time"
             }
           ]
         },
@@ -11980,7 +12465,7 @@
             {
               "file": "queries.gov/system.query_log_exceptions_1_day.sql",
               "applies_from": "22.8.0.0",
-              "sha256": "d7a5ba89e90e672299f686fb19afd6316dec901fe5805305a182d2f34ba99ea3",
+              "sha256": "08984f9859a9d76c9f38ec1cda59dddf913967b1b8e2e96e4329c2ba57721340",
               "tier": "essential",
               "tables": [
                 "system.query_log"
@@ -12003,9 +12488,14 @@
                   "name": "count",
                   "expr": "count()",
                   "class": "metadata"
+                },
+                {
+                  "name": "catalog_state_timeouts",
+                  "expr": "countIf(ql.exception LIKE '%is not finished on % of % hosts%')",
+                  "class": "metadata"
                 }
               ],
-              "sql": "-- tier: essential\n-- Failed queries per hour and error code, counted once per query.\n-- query_log_details_7_days repeats a query once per table it touched (LEFT\n-- ARRAY JOIN tables), so a count read off it is either doubled or, de-\n-- duplicated, merges two executions of one pattern on different tables;\n-- the exception alerts (high_exception_rate, keeper_exception_spike,\n-- too_many_simultaneous_queries) read this exact count instead. Only failed\n-- rows are read; one day covers their 24-hour look-back.\n-- Gov: no exception text (it embeds identifiers and literals).\nSELECT\n    toStartOfHour(event_time)  AS time,\n    type,\n    exception_code,\n    count()                    AS count\nFROM system.query_log\nWHERE event_time > now() - INTERVAL 1 DAY AND event_time <= now()\n  AND exception_code != 0\nGROUP BY time, type, exception_code\nORDER BY time, exception_code"
+              "sql": "-- tier: essential\n-- Failed queries per hour and error code, counted once per query.\n-- query_log_details_7_days repeats a query once per table it touched (LEFT\n-- ARRAY JOIN tables), so a count read off it is either doubled or, de-\n-- duplicated, merges two executions of one pattern on different tables;\n-- the exception alerts (high_exception_rate, keeper_exception_spike,\n-- too_many_simultaneous_queries) read this exact count instead. Only failed\n-- rows are read; one day covers their 24-hour look-back.\n-- Gov: no exception text (it embeds identifiers and literals).\nSELECT\n    toStartOfHour(event_time)  AS time,\n    type,\n    exception_code,\n    count()                    AS count,\n    -- DDL that timed out waiting for a replica to apply the replicated\n    -- catalog state (P-71): counted exactly, not inferred from the sample.\n    countIf(ql.exception LIKE '%is not finished on % of % hosts%') AS catalog_state_timeouts\nFROM system.query_log AS ql\nWHERE event_time > now() - INTERVAL 1 DAY AND event_time <= now()\n  AND exception_code != 0\nGROUP BY time, type, exception_code\nORDER BY time, exception_code"
             }
           ]
         },
@@ -16197,6 +16687,32 @@
       "query": "SELECT\n  database,\n  table,\n  count()                                  AS detached_count,\n  formatReadableSize(sum(bytes_on_disk))   AS total_size,\n  groupArray(reason)                       AS reasons\nFROM {sys.detached_parts}\n-- system databases skipped before the per-table listing (see the collector)\nWHERE database NOT IN ('system', 'information_schema', 'INFORMATION_SCHEMA')\n  AND {detached_scope}\nGROUP BY database, table\nORDER BY sum(bytes_on_disk) DESC"
     },
     {
+      "name": "distribution_queue_backlog",
+      "title": "Distributed insert queue failing, broken or stopped",
+      "severity": "warning",
+      "file": "alerts/23.3.1.0/distribution_queue_backlog.yaml",
+      "applies_from": "23.3.1.0",
+      "sha256": "e607061f4c2691ba29f1152d4a5701b9eee26e0095ac1d36869b0831344eb38c",
+      "modes": [
+        "onprem",
+        "gov"
+      ],
+      "check": "go:distribution_queue_backlog",
+      "source": [
+        "system.distribution_queue"
+      ],
+      "sends_sql": "only with -output-format native or tsv; with the default jsonl the rule is evaluated in Go over the collected files named in source and sends nothing",
+      "tables": [
+        "system.distribution_queue"
+      ],
+      "investigate_tables": [
+        "system.disks",
+        "system.distribution_queue",
+        "system.text_log"
+      ],
+      "query": "SELECT\n  hostName() AS hostname,\n  database,\n  table,\n  data_path,\n  multiIf(last_exception != '', 'failing', broken_data_files > 0, 'broken', 'stopped') AS state,\n  is_blocked,\n  error_count,\n  data_files,\n  formatReadableSize(data_compressed_bytes) AS pending,\n  broken_data_files,\n  if(position(last_exception, 'Code: ') > 0,\n     toUInt32OrZero(splitByNonAlpha(substring(last_exception, position(last_exception, 'Code: ') + 6))[1]),\n     0) AS last_exception_code,\n  if(last_exception_time > toDateTime(0), toString(last_exception_time), '') AS last_exception_time,\n  substring(last_exception, 1, 300) AS last_exception\nFROM {sys.distribution_queue}\nWHERE last_exception != ''\n   OR broken_data_files > 0\n   OR (is_blocked AND data_files > 0)\nORDER BY last_exception = '', broken_data_files = 0, data_compressed_bytes DESC\nLIMIT 50"
+    },
+    {
       "name": "fetch_pool_saturated",
       "title": "Background fetch pool saturated for hours",
       "severity": "warning",
@@ -16930,6 +17446,7 @@
         "system.detached_parts",
         "system.dictionaries",
         "system.disks",
+        "system.distribution_queue",
         "system.error_log",
         "system.errors",
         "system.functions",

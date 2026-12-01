@@ -176,7 +176,7 @@ func goQueries() []GoQuery {
 // query when they are built from the server rather than the bundle.
 var DashboardLiveTables = []string{
 	"system.asynchronous_insert_log", "system.clusters", "system.columns", "system.crash_log",
-	"system.data_skipping_indices", "system.detached_parts", "system.dictionaries", "system.disks",
+	"system.data_skipping_indices", "system.detached_parts", "system.dictionaries", "system.disks", "system.distribution_queue",
 	"system.error_log", "system.errors", "system.functions", "system.metric_log", "system.mutations",
 	"system.part_log", "system.parts", "system.query_log", "system.replicas", "system.replication_queue",
 	"system.server_settings", "system.settings", "system.tables", "system.text_log", "system.view_refreshes",
