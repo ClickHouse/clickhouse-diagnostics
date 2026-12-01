@@ -1,0 +1,106 @@
+package main
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+)
+
+var gib = float64(1 << 30)
+
+// memBundle is a single-node bundle shaped like a real incident: tracked
+// memory near the server limit, almost none of it held by queries, merges
+// or caches, and a huge metadata cache of an object-storage-with-Keeper disk.
+func memBundle(tracked, cacheObjects float64, hours []float64) map[string][]map[string]any {
+	metrics := []map[string]any{
+		{"metric": "MemoryTracking", "value": fmt.Sprint(int64(tracked))},
+		{"metric": "MetadataFromKeeperCacheObjects", "value": fmt.Sprint(int64(cacheObjects))},
+		{"metric": "MarkCacheBytes", "value": fmt.Sprint(int64(0.84 * gib))},
+		{"metric": "MergesMutationsMemoryTracking", "value": fmt.Sprint(int64(0.76 * gib))},
+		{"metric": "QueryConditionCacheBytes", "value": fmt.Sprint(int64(0.1 * gib))},
+	}
+	async := []map[string]any{
+		{"metric": "jemalloc.allocated", "value": fmt.Sprint(tracked * 1.015)},
+		{"metric": "jemalloc.resident", "value": fmt.Sprint(tracked * 1.075)},
+		{"metric": "MemoryResident", "value": fmt.Sprint(tracked * 1.037)},
+		{"metric": "OSMemoryTotal", "value": fmt.Sprint(125.78 * gib)},
+		{"metric": "TotalPrimaryKeyBytesInMemoryAllocated", "value": fmt.Sprint(0.26 * gib)},
+		{"metric": "QueriesMemoryUsage", "value": fmt.Sprint(0.03 * gib)},
+		// On-disk cache: must never be counted as memory.
+		{"metric": "FilesystemCacheBytes", "value": fmt.Sprint(326.0 * gib)},
+	}
+	var ml []map[string]any
+	for i, h := range hours {
+		ml = append(ml, map[string]any{"time": fmt.Sprintf("2026-10-29 %02d:00:00", i), "avg_memory_tracking_bytes": fmt.Sprint(int64(h * gib))})
+	}
+	return map[string][]map[string]any{
+		"system.metrics":              metrics,
+		"system.asynchronous_metrics": async,
+		"system.server_settings":      {{"name": "max_server_memory_usage", "value": fmt.Sprint(int64(100.88 * gib))}},
+		"system.metric_log_7_days":    ml,
+	}
+}
+
+// HC-5.1 / HC-5.10 / P-70: memory near the limit is reported, what holds it
+// is accounted for, and a metadata cache that explains the rest is named
+// with its mitigation and the time left.
+func TestInspectBundle_MemoryComposition(t *testing.T) {
+	rising := []float64{}
+	for i := 0; i <= 12; i++ { // +0.55 GiB an hour, like a 13 GiB/day leak
+		rising = append(rising, 88.5+0.55*float64(i))
+	}
+	out := runPrepassAZL(t, memBundle(95.05*gib, 228177555, rising))
+	for _, want := range []string{
+		"HC-5.1", "tracked memory 95.05 GiB = 94 % of the server limit (100.88 GiB)",
+		"rising 13.2 GiB a day", "about 10 h to the limit",
+		"HC-5.10", "not held by queries, merges or caches",
+		"MetadataFromKeeperCacheObjects = 228,177,555",
+		"P-70", "SYSTEM DROP DISK METADATA CACHE",
+		"allocations, not fragmentation",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("pre-pass lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "326") {
+		t.Errorf("the on-disk filesystem cache is counted as memory:\n%s", out)
+	}
+
+	// The same memory with a small metadata cache: unexplained memory is
+	// reported, but this pattern is not named.
+	out = runPrepassAZL(t, memBundle(95.05*gib, 640000, rising))
+	if !strings.Contains(out, "not held by queries, merges or caches") || strings.Contains(out, "P-70") {
+		t.Errorf("small cache: want HC-5.10 without P-70:\n%s", out)
+	}
+
+	// A healthy server: nothing about memory.
+	out = runPrepassAZL(t, memBundle(20*gib, 3000000, []float64{19, 19.5, 20}))
+	if strings.Contains(out, "HC-5.1") || strings.Contains(out, "HC-5.10") {
+		t.Errorf("healthy server reported:\n%s", out)
+	}
+}
+
+// Cloud (and an onprem run switched to cloud collection): system.metrics
+// carries every replica, so the hosts are ranked and the ones whose cache
+// stays small are named — the cluster view the engineer had to ask for.
+func TestInspectBundle_MemoryCompositionPerHost(t *testing.T) {
+	var metrics []map[string]any
+	add := func(h string, tracked, objects float64) {
+		metrics = append(metrics,
+			map[string]any{"hostname": h, "metric": "MemoryTracking", "value": fmt.Sprint(int64(tracked))},
+			map[string]any{"hostname": h, "metric": "MetadataFromKeeperCacheObjects", "value": fmt.Sprint(int64(objects))})
+	}
+	add("node-a", 92*gib, 224500000)
+	add("node-b", 91.1*gib, 219900000)
+	add("node-c", 24*gib, 25000000)
+	add("node-d", 19.4*gib, 3500000)
+	out := runPrepassAZL(t, map[string][]map[string]any{
+		"system.metrics":         metrics,
+		"system.server_settings": {{"name": "max_server_memory_usage", "value": fmt.Sprint(int64(100.88 * gib))}},
+	})
+	for _, want := range []string{"P-70", "node-a 92.0 GiB / 224.5M objects", "node-b 91.1 GiB / 219.9M objects", "stay small: node-d"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("pre-pass lacks %q:\n%s", want, out)
+		}
+	}
+}

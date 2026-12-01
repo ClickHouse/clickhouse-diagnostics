@@ -558,6 +558,145 @@ def distribution_queue_checks(base: str, add) -> None:
                 "system.metric_log_7_days distributed_delayed_inserts", "HC-3.26")
 
 
+# Memory that has a byte count of its own: caches, merges and queries. What
+# MemoryTracking holds beyond these is "unexplained" — not necessarily a leak,
+# but nothing the bundle can name directly. FilesystemCacheBytes is the on-DISK
+# cache and is deliberately absent.
+_MEM_PARTS_METRICS = ("MarkCacheBytes", "UncompressedCacheBytes", "IndexMarkCacheBytes", "IndexUncompressedCacheBytes",
+                      "QueryCacheBytes", "QueryConditionCacheBytes", "CompiledExpressionCacheBytes", "PrimaryIndexCacheBytes",
+                      "PageCacheBytes", "MergesMutationsMemoryTracking")
+_MEM_PARTS_ASYNC = ("TotalPrimaryKeyBytesInMemoryAllocated", "TotalIndexGranularityBytesInMemoryAllocated", "QueriesMemoryUsage")
+# Bytes per cached object of an object-storage-with-Keeper disk's metadata
+# cache, fitted across 28 nodes of one cluster (memory ~ 16.4 GiB + 361 B per
+# object). A heuristic: the check leans on the share it explains, not on the
+# exact constant.
+_KEEPER_META_BYTES_PER_OBJECT = 360
+
+
+def memory_checks(base: str, add) -> None:
+    """HC-5.1 (tracked memory against the server limit, and its trend),
+    HC-5.10 (how much of it no cache, merge or query accounts for) and P-70
+    (a metadata cache of an object-storage-with-Keeper disk that explains it).
+
+    system.metrics carries one row per metric, plus `hostname` in a cloud
+    collection (or an onprem run switched to one) — then every replica is
+    judged and ranked."""
+    met = read_jsonl(first("system.metrics_*.jsonl", base))
+    if not met:
+        return
+    asy = read_jsonl(first("system.asynchronous_metrics_*.jsonl", base))
+    ss = {r.get("name"): r.get("value") for r in read_jsonl(first("system.server_settings_*.jsonl", base))}
+
+    def by_host(rows):
+        out = {}
+        for r in rows:
+            v = num(r.get("value"))
+            if v is None:
+                continue
+            out.setdefault(r.get("hostname") or "", {})[r.get("metric")] = v
+        return out
+
+    hm, ha = by_host(met), by_host(asy)
+    gib = 1 << 30
+
+    def limit_for(host):
+        lim = num(ss.get("max_server_memory_usage")) or 0
+        if lim > 0:
+            return lim
+        ram = ha.get(host, ha.get("", {})).get("OSMemoryTotal")
+        ratio = num(ss.get("max_server_memory_usage_to_ram_ratio")) or 0.9
+        return ram * ratio if ram else 0
+
+    nodes = []
+    for host, m in hm.items():
+        tracked = m.get("MemoryTracking")
+        if not tracked:
+            continue
+        a = ha.get(host, {})
+        explained = sum(m.get(k, 0) for k in _MEM_PARTS_METRICS) + sum(a.get(k, 0) for k in _MEM_PARTS_ASYNC)
+        nodes.append({"host": host, "tracked": tracked, "limit": limit_for(host), "explained": explained,
+                      "objects": m.get("MetadataFromKeeperCacheObjects", 0), "async": a})
+    if not nodes:
+        return
+    nodes.sort(key=lambda n: -n["tracked"])
+    src = "system.metrics MemoryTracking, system.server_settings max_server_memory_usage"
+
+    # HC-5.1 — memory against the limit; on one node, also its slope.
+    hot = [n for n in nodes if n["limit"] and n["tracked"] >= 0.8 * n["limit"]]
+    if hot:
+        worst = hot[0]
+        pct = 100 * worst["tracked"] / worst["limit"]
+        who = f" on {worst['host']}" if worst["host"] else ""
+        ev = f"tracked memory {human(worst['tracked'])} = {pct:.0f} % of the server limit ({human(worst['limit'])}){who}"
+        if len(nodes) > 1:
+            ev += f"; {len(hot)} of {len(nodes)} hosts ≥ 80 %"
+        ml = [r for r in read_jsonl(first("system.metric_log_7_days_*.jsonl", base)) if num(r.get("avg_memory_tracking_bytes"))]
+        if len(nodes) == 1 and len(ml) >= 6:
+            ys = [num(r["avg_memory_tracking_bytes"]) for r in ml]
+            xs = list(range(len(ys)))
+            mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
+            den = sum((x - mx) ** 2 for x in xs)
+            slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den if den else 0  # bytes per hour
+            if slope > 0:
+                ev += f"; rising {slope * 24 / gib:.1f} GiB a day over {len(ys)} h of metric_log"
+                left = (worst["limit"] - worst["tracked"]) / slope
+                ev += f" — about {int(left)} h to the limit" if left >= 0 else " — already past the limit"
+        add("critical" if pct >= 90 else "warning", "memory", "server memory close to its limit",
+            ev + f" — {src}", "HC-5.1")
+
+    # HC-5.10 — what holds it.
+    def unexplained(n):
+        return n["tracked"] - n["explained"]
+
+    heavy = [n for n in nodes if (not n["limit"] or n["tracked"] >= 0.5 * n["limit"])
+             and unexplained(n) >= 0.5 * n["tracked"] and unexplained(n) >= 8 * gib]
+    if not heavy:
+        return
+    w = heavy[0]
+    a = w["async"]
+    alloc, resid = a.get("jemalloc.allocated"), a.get("jemalloc.resident")
+    frag = ""
+    if alloc and resid:
+        frag = ("; jemalloc allocated " + human(alloc) + ", resident " + human(resid) +
+                (" — allocations, not fragmentation" if resid - alloc < 0.1 * w["tracked"] else " — part of it is fragmentation"))
+    who = f" on {w['host']}" if w["host"] else ""
+    add("warning", "memory",
+        f"{human(unexplained(w))} ({100 * unexplained(w) / w['tracked']:.0f} %) of tracked memory{who} not held by queries, merges or caches",
+        f"MemoryTracking {human(w['tracked'])}, caches + merges + queries {human(w['explained'])}{frag} — "
+        "system.metrics / system.asynchronous_metrics (FilesystemCacheBytes is on disk and not counted)", "HC-5.10")
+
+    # P-70 — a metadata cache of an object-storage-with-Keeper disk that explains it.
+    cached = [n for n in heavy if n["objects"] >= 10_000_000
+              and n["objects"] * _KEEPER_META_BYTES_PER_OBJECT >= 0.5 * unexplained(n)]
+    if not cached:
+        return
+    c = cached[0]
+    est = c["objects"] * _KEEPER_META_BYTES_PER_OBJECT
+    ev = (f"MetadataFromKeeperCacheObjects = {int(c['objects']):,} — at ~{_KEEPER_META_BYTES_PER_OBJECT} B each about "
+          f"{human(est)} of the {human(unexplained(c))} unexplained")
+    if len(nodes) > 1:
+        ev += "; hosts: " + ", ".join(f"{n['host']} {n['tracked'] / gib:.1f} GiB / {n['objects'] / 1e6:.1f}M objects" for n in cached[:5])
+        top = max(n["objects"] for n in nodes)
+        small = [n["host"] for n in nodes if n["objects"] < 0.1 * top]
+        if small:
+            ev += "; stay small: " + ", ".join(small[:8]) + " — compare their role (merges, inserts, reads)"
+        if len(nodes) >= 4:
+            xs = [n["objects"] for n in nodes]
+            ys = [n["tracked"] for n in nodes]
+            mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
+            sxx = sum((x - mx) ** 2 for x in xs)
+            syy = sum((y - my) ** 2 for y in ys)
+            if sxx and syy:
+                b = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx
+                r2 = (b * b * sxx) / syy
+                if r2 >= 0.9 and b > 0:
+                    ev += f"; across {len(nodes)} hosts memory ≈ {human(my - b * mx)} + {b:.0f} B × objects (r² {r2:.2f})"
+    ev += (" — mitigation, one node at a time: SYSTEM DROP DISK METADATA CACHE <disk>; SYSTEM JEMALLOC PURGE "
+           "(the node stalls while it runs, about 94 s per 25M objects); fix: upstream (stale entries for removed parts)")
+    add("critical" if c["limit"] and c["tracked"] >= 0.9 * c["limit"] else "warning", "memory",
+        "the metadata cache of an object-storage-with-Keeper disk holds most of the server's memory", ev, "HC-5.10/P-70")
+
+
 def lag_and_schedule_pool_checks(base: str, add) -> None:
     """HC-3.24 (replication delay per host per hour) and HC-3.25 (schedule
     pool task types)."""
@@ -1737,6 +1876,7 @@ def analyse(base: str):
     aggregated_zk_checks(base, add)
     lag_and_schedule_pool_checks(base, add)
     distribution_queue_checks(base, add)
+    memory_checks(base, add)
     config_merge_checks(base, add)
     th = read_jsonl(first("system.text_log_histogram_1_day_*.jsonl", base))
     if th:
