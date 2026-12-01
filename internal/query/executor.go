@@ -274,13 +274,18 @@ func (e *Executor) executeQuery(query internal.QueryFile, outputDir, timestamp s
 	result, err := e.client.ExecuteQuery(sqlText)
 	elapsed := time.Since(started)
 	retried := ""
-	if err != nil && e.retriesLastHour(query.Name, err) {
+	if class := e.lastHourRetryClass(query.Name, err); class != "" {
 		// A server at its memory limit, or too slow for a day of text_log:
-		// the last hour still shows what it is logging now. The watchdog sees
-		// the first failure — a timeout still switches a full run to essential.
-		e.watch.Observe(query.Name, elapsed, err)
-		retried = fmt.Sprintf("last hour only — the default window failed after %.0f s: %s", elapsed.Seconds(), firstLine(err.Error()))
-		fmt.Printf("Retrying '%s' over the last hour: %s\n", query.Name, firstLine(err.Error()))
+		// the last hour still shows what it is logging now. A first-attempt
+		// timeout is shown to the watchdog — it must still switch a full run
+		// to essential; a recovered memory failure is not, or it and the
+		// retry would count as two slow queries in a row. The note carries
+		// the error class only: Extra is not redacted in gov mode.
+		if strings.HasPrefix(class, "TIMEOUT") || strings.HasPrefix(class, "client") {
+			e.watch.Observe(query.Name, elapsed, err)
+		}
+		retried = fmt.Sprintf("last hour only — the default window failed after %.0f s: %s", elapsed.Seconds(), class)
+		fmt.Printf("Retrying '%s' over the last hour: the default window failed (%s)\n", query.Name, class)
 		if sqlText, err = build(textLogRetryWindow); err == nil {
 			result, err = e.client.ExecuteQuery(sqlText)
 		}
@@ -432,30 +437,23 @@ var textLogRetryCollectors = map[string]bool{
 
 const textLogRetryWindow = time.Hour
 
-// retriesLastHour: a text_log collector whose default window failed on
-// memory (241) or time (159, or the client's own deadline) is run once more
-// over the last hour — unless the operator set -from / -to (their window is
-// never narrowed) or the time budget is already spent.
-func (e *Executor) retriesLastHour(name string, err error) bool {
-	if !textLogRetryCollectors[name] || !e.from.IsZero() || !e.to.IsZero() || e.watch.OverBudget() {
-		return false
+// lastHourRetryClass is the class of a failure that sends a text_log
+// collector's default window back for one more attempt over the last hour —
+// memory (241) or time (159, or the client's own deadline) — or "" when it
+// is not retried: another collector or error, an explicit -from / -to (the
+// operator's window is never narrowed), or a spent time budget.
+func (e *Executor) lastHourRetryClass(name string, err error) string {
+	if err == nil || !textLogRetryCollectors[name] || !e.from.IsZero() || !e.to.IsZero() || e.watch.OverBudget() {
+		return ""
 	}
 	msg := err.Error()
-	for _, s := range []string{"Code: 241", "MEMORY_LIMIT_EXCEEDED", "Code: 159", "TIMEOUT_EXCEEDED", "deadline exceeded", "Client.Timeout", "i/o timeout"} {
-		if strings.Contains(msg, s) {
-			return true
-		}
+	switch {
+	case strings.Contains(msg, "Code: 241") || strings.Contains(msg, "MEMORY_LIMIT_EXCEEDED"):
+		return "MEMORY_LIMIT_EXCEEDED (241)"
+	case strings.Contains(msg, "Code: 159") || strings.Contains(msg, "TIMEOUT_EXCEEDED"):
+		return "TIMEOUT_EXCEEDED (159)"
+	case strings.Contains(msg, "deadline exceeded") || strings.Contains(msg, "Client.Timeout") || strings.Contains(msg, "i/o timeout"):
+		return "client timeout"
 	}
-	return false
-}
-
-// firstLine is an error's first line, for the log row and the console.
-func firstLine(s string) string {
-	if i := strings.IndexByte(s, '\n'); i >= 0 {
-		s = s[:i]
-	}
-	if len(s) > 160 {
-		s = s[:160] + "…"
-	}
-	return s
+	return ""
 }

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"clickhouse-diagnostic/internal"
+	"clickhouse-diagnostic/internal/collectmode"
 	"clickhouse-diagnostic/internal/runlog"
 	"clickhouse-diagnostic/pkg"
 )
@@ -77,8 +78,17 @@ func TestExecutor_TextLogRetriesTheLastHour(t *testing.T) {
 			t.Fatalf("windows sent: %v", *seen)
 		}
 		for _, e := range rec.Entries() {
-			if e.Status != "ok" || !strings.Contains(e.Extra, "last hour only") || !strings.Contains(e.Extra, fail[:9]) {
-				t.Errorf("%s: status %q, note %q — want ok and 'last hour only' with the first error's code", e.Name, e.Status, e.Extra)
+			class := "MEMORY_LIMIT_EXCEEDED (241)"
+			if strings.Contains(fail, "159") {
+				class = "TIMEOUT_EXCEEDED (159)"
+			}
+			if e.Status != "ok" || !strings.Contains(e.Extra, "last hour only") || !strings.Contains(e.Extra, class) {
+				t.Errorf("%s: status %q, note %q — want ok and 'last hour only' with %s", e.Name, e.Status, e.Extra, class)
+			}
+			// Review: Extra is not redacted in gov mode, so it carries the
+			// error class only, never server text (hosts, paths, URLs).
+			if strings.Contains(e.Extra, "DB::Exception") || strings.Contains(e.Extra, "Code: ") {
+				t.Errorf("%s: the note carries the error text: %q", e.Name, e.Extra)
 			}
 		}
 		if n := len(rec.Entries()); n != 3 {
@@ -116,5 +126,27 @@ func TestExecutor_TextLogRetryScope(t *testing.T) {
 		ExecuteQueries(retryQueries(t, "system.text_log.sql"), t.TempDir())
 	if len(*seen) > 1 || rec.Entries()[0].Status != "failed" {
 		t.Fatalf("an explicit window was narrowed: %v", *seen)
+	}
+}
+
+// Review: the watchdog sees a first-attempt TIMEOUT (it must still switch a
+// full run to essential), but not a memory failure the retry recovered —
+// otherwise a slow 241 and its retry count as two slow queries in a row.
+func TestExecutor_TextLogRetryWatchdog(t *testing.T) {
+	for _, c := range []struct {
+		fail string
+		trip bool
+	}{
+		{memErr, false},
+		{"Code: 159. DB::Exception: Timeout exceeded: elapsed 30.0 seconds. (TIMEOUT_EXCEEDED)", true},
+	} {
+		client, _ := retryServer(t, c.fail)
+		w := collectmode.NewWatchdog(0)
+		w.Start()
+		_, _ = NewExecutor(client).WithMode("onprem").WithRecorder(runlog.New()).WithWatchdog(w).
+			ExecuteQueries(retryQueries(t, "system.text_log.sql"), t.TempDir())
+		if tripped, why := w.Tripped(); tripped != c.trip {
+			t.Errorf("%.40s: tripped=%v (%s), want %v", c.fail, tripped, why, c.trip)
+		}
 	}
 }
