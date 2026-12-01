@@ -79,6 +79,18 @@ func collectKind(w *collectmode.Watchdog) string {
 }
 
 // skippedCollectors lists the collectors the run did not execute.
+// lastHourCollectors are the collectors whose default window failed and
+// that were run again over the last hour (query.textLogRetryCollectors).
+func lastHourCollectors(rec *runlog.Recorder) []string {
+	var out []string
+	for _, e := range rec.Entries() {
+		if e.Stage == "collector" && e.Status == "ok" && strings.Contains(e.Extra, "last hour only") {
+			out = append(out, strings.TrimSuffix(e.Name, ".sql"))
+		}
+	}
+	return out
+}
+
 func skippedCollectors(rec *runlog.Recorder) []string {
 	var out []string
 	for _, e := range rec.Entries() {

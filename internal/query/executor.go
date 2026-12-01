@@ -44,6 +44,9 @@ type Executor struct {
 	watch *collectmode.Watchdog
 	// maxLookback caps every {from:<default>} window (essential: 1 day).
 	maxLookback time.Duration
+	// observed: executeQuery showed this collector's attempts to the
+	// watchdog itself (a text_log retry), so ExecuteQueries must not.
+	observed bool
 	// detachedScope / detachedScopeP fill {detached_scope(_p)}.
 	detachedScope, detachedScopeP string
 	// keeperDown: skip collectors that need a live Keeper session, with
@@ -178,8 +181,11 @@ func (e *Executor) ExecuteQueries(queries map[string]internal.QueryFile, outputD
 			continue
 		}
 		started := time.Now()
+		e.observed = false
 		err := e.executeQuery(query, finalOutputDir, timestamp)
-		e.watch.Observe(query.Name, time.Since(started), err)
+		if !e.observed { // a retried collector has shown each attempt itself
+			e.watch.Observe(query.Name, time.Since(started), err)
+		}
 		if err != nil {
 			fmt.Printf("Error executing query '%s': %v\n", query.Name, err)
 			errorCount++
@@ -222,32 +228,36 @@ func (e *Executor) executeQuery(query internal.QueryFile, outputDir, timestamp s
 	// mode, replaces the public '%salt%' marker with the customer salt.
 	// Salt format is validated upstream (alphanumeric only), so it cannot
 	// break out of the SQL string literal.
-	sqlText := Apply(string(queryContent), Vars{
-		Mode:           e.mode,
-		From:           e.from,
-		To:             e.to,
-		GovSalt:        e.salt,
-		MaxLookback:    e.lookback(),
-		DetachedScope:  e.detachedScope,
-		DetachedScopeP: e.detachedScopeP,
-	})
+	build := func(lookback time.Duration) (string, error) {
+		sqlText := Apply(string(queryContent), Vars{
+			Mode:           e.mode,
+			From:           e.from,
+			To:             e.to,
+			GovSalt:        e.salt,
+			MaxLookback:    lookback,
+			DetachedScope:  e.detachedScope,
+			DetachedScopeP: e.detachedScopeP,
+		})
 
-	// A placeholder left unbound would reach the server as a literal
-	// brace: either a parse error or, worse, a silently wrong window.
-	if unbound := UnboundPlaceholders(sqlText); len(unbound) > 0 {
-		err := fmt.Errorf("query '%s' has unbound placeholder(s) %v", query.Name, unbound)
-		e.rec.Record(runlog.Entry{Stage: "collector", Name: query.Name, Source: query.DirName, Status: "failed", Rows: -1, Error: err.Error()})
-		return err
+		// A placeholder left unbound would reach the server as a literal
+		// brace: either a parse error or, worse, a silently wrong window.
+		if unbound := UnboundPlaceholders(sqlText); len(unbound) > 0 {
+			return "", fmt.Errorf("query '%s' has unbound placeholder(s) %v", query.Name, unbound)
+		}
+
+		// Serialise in the configured format, replacing any FORMAT the file
+		// carries. Done before validation so the validator sees exactly the
+		// text that will be sent to the server.
+		sqlText = e.outputFormat().Apply(sqlText)
+
+		// Security: enforce read-only SELECT before execution.
+		if err := ValidateQueryContent(sqlText); err != nil {
+			return "", fmt.Errorf("security validation failed for '%s': %w", query.Name, err)
+		}
+		return sqlText, nil
 	}
-
-	// Serialise in the configured format, replacing any FORMAT the file
-	// carries. Done before validation so the validator sees exactly the
-	// text that will be sent to the server.
-	sqlText = e.outputFormat().Apply(sqlText)
-
-	// Security: enforce read-only SELECT before execution.
-	if err := ValidateQueryContent(sqlText); err != nil {
-		err = fmt.Errorf("security validation failed for '%s': %w", query.Name, err)
+	sqlText, err := build(e.lookback())
+	if err != nil {
 		e.rec.Record(runlog.Entry{Stage: "collector", Name: query.Name, Source: query.DirName, Status: "failed", Rows: -1, Error: err.Error()})
 		return err
 	}
@@ -269,6 +279,29 @@ func (e *Executor) executeQuery(query internal.QueryFile, outputDir, timestamp s
 	started := time.Now()
 	result, err := e.client.ExecuteQuery(sqlText)
 	elapsed := time.Since(started)
+	retried := ""
+	if class := e.lastHourRetryClass(query.Name, err); class != "" {
+		// A server at its memory limit, or too slow for a day of text_log:
+		// the last hour still shows what it is logging now. The watchdog sees
+		// each attempt once, with its own duration (ExecuteQueries skips its
+		// cumulative one): a first-attempt timeout still switches a full run
+		// to essential, a fast retry does not extend a slow streak. The
+		// switch runs setting probes in its callback, so the budget is
+		// checked again before the retry is sent. The note carries the error
+		// class only: Extra is not redacted in gov mode.
+		e.observed = true
+		e.watch.Observe(query.Name, elapsed, err)
+		if !e.watch.OverBudget() {
+			retried = fmt.Sprintf("last hour only — the default window failed after %.0f s: %s", elapsed.Seconds(), class)
+			fmt.Printf("Retrying '%s' over the last hour: the default window failed (%s)\n", query.Name, class)
+			again := time.Now()
+			if sqlText, err = build(textLogRetryWindow); err == nil {
+				result, err = e.client.ExecuteQuery(sqlText)
+			}
+			e.watch.Observe(query.Name, time.Since(again), err)
+			elapsed = time.Since(started)
+		}
+	}
 	if err != nil {
 		e.rec.Record(runlog.Entry{Stage: "collector", Name: query.Name, Source: query.DirName, Status: "failed",
 			Duration: elapsed, Rows: -1, Error: err.Error()})
@@ -310,6 +343,9 @@ func (e *Executor) executeQuery(query internal.QueryFile, outputDir, timestamp s
 	extra := outputFileName
 	if redactedNote != "" {
 		extra += "; " + redactedNote
+	}
+	if retried != "" {
+		extra += "; " + retried
 	}
 	e.rec.Record(runlog.Entry{Stage: "collector", Name: query.Name, Source: query.DirName, Status: "ok",
 		Duration: elapsed, Bytes: int64(len(result)), Rows: rows, Extra: extra})
@@ -399,4 +435,36 @@ func (e *Executor) lookback() time.Duration {
 		return collectmode.EssentialLookback
 	}
 	return 0
+}
+
+// textLogRetryCollectors are the collectors that read a day of text_log —
+// the three that failed together, on memory and on time, on a server at its
+// memory limit. Each gets one more attempt over textLogRetryWindow.
+var textLogRetryCollectors = map[string]bool{
+	"system.text_log.sql":                 true,
+	"system.text_log_histogram_1_day.sql": true,
+	"system.text_log_keeper_1_day.sql":    true,
+}
+
+const textLogRetryWindow = time.Hour
+
+// lastHourRetryClass is the class of a failure that sends a text_log
+// collector's default window back for one more attempt over the last hour —
+// memory (241) or time (159, or the client's own deadline) — or "" when it
+// is not retried: another collector or error, an explicit -from / -to (the
+// operator's window is never narrowed), or a spent time budget.
+func (e *Executor) lastHourRetryClass(name string, err error) string {
+	if err == nil || !textLogRetryCollectors[name] || !e.from.IsZero() || !e.to.IsZero() || e.watch.OverBudget() {
+		return ""
+	}
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "Code: 241") || strings.Contains(msg, "MEMORY_LIMIT_EXCEEDED"):
+		return "MEMORY_LIMIT_EXCEEDED (241)"
+	case strings.Contains(msg, "Code: 159") || strings.Contains(msg, "TIMEOUT_EXCEEDED"):
+		return "TIMEOUT_EXCEEDED (159)"
+	case strings.Contains(msg, "deadline exceeded") || strings.Contains(msg, "Client.Timeout") || strings.Contains(msg, "i/o timeout"):
+		return "client timeout"
+	}
+	return ""
 }

@@ -1831,6 +1831,11 @@ def analyse(base: str):
             slow = sorted(coll, key=lambda r: -r["ms"])[:3]
             out["execution_log"] = {"collectors": len(coll), "ok": len(ok), "failed": [f"{r['name']} ({r['source']}): {r['error'][:90]}" for r in failed],
                                     "slowest": [f"{r['name']} {r['ms'] / 1000:.1f} s" for r in slow], "total_s": round(sum(r["ms"] for r in coll) / 1000, 1)}
+            last_hour = [r for r in ok if "last hour only" in r["note"]]
+            if last_hour:
+                add("warning", "coverage", f"{len(last_hour)} collector(s) cover only the last hour — their default window failed on memory or time and they were run again over 1 h",
+                    "; ".join(f"{r['name']}: {r['note'].split('last hour only', 1)[1][:110].lstrip(' —')}" for r in last_hour)
+                    + " — earlier log lines are not in the bundle; ask for them, or read logs/ when collected", "HC-0")
             timeouts = [r for r in failed if "Code: 159" in r["error"] or "TIMEOUT_EXCEEDED" in r["error"]]
             if timeouts:
                 add("warning", "coverage", f"{len(timeouts)} collector(s) hit the tool's own -query-timeout (code 159) — the server was too slow for these system tables; their files are missing",
