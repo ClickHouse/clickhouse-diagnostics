@@ -715,6 +715,117 @@ def memory_checks(base: str, add) -> None:
         "memory consistent with P-70: the metadata cache of an object-storage-with-Keeper disk could hold most of it", ev, "HC-5.10/P-70")
 
 
+_CATALOG_STUCK_RE = re.compile(r"State update to version \d+ is not finished on (\d+) of (\d+) hosts")
+
+
+def cloud_patterns_checks(base: str, add) -> None:
+    """P-71 (a replica stuck applying the replicated catalog state), P-72 (an
+    access check tightened in a minor build breaks a working object), P-73
+    (deduplicated async inserts on SharedMergeTree — check for a TRUNCATE /
+    DROP PARTITION before them) and P-74 (a filesystem cache larger than all
+    MergeTree data: entries for parts that no longer exist)."""
+    version = (read_jsonl(first("system.version_*.jsonl", base)) or [{}])[0].get("version") or "?"
+    errs = read_jsonl(first("system.errors_*.jsonl", base))
+
+    # P-71 — every DDL waits for the replica that cannot apply the state.
+    # The collector keeps one sample message per hour, type and code, so the
+    # count comes from catalog_state_timeouts (exact); bundles without that
+    # column only show that at least one sampled message matched.
+    ex = read_jsonl(first("system.query_log_exceptions_1_day_*.jsonl", base))
+    exact = sum(num(r.get("catalog_state_timeouts")) or 0 for r in ex)
+    sampled = [m for m in (_CATALOG_STUCK_RE.search(str(r.get("exception") or "")) for r in ex) if m]
+    has_col = any("catalog_state_timeouts" in r for r in ex)
+    if exact or (sampled and not has_col):
+        shape = f" on {sampled[-1].group(1)} of {sampled[-1].group(2)} hosts" if sampled else ""
+        if exact:
+            ev = f"{int(exact)} DDL failed in the last day with 159 \"State update to version N is not finished{shape}\""
+        else:
+            ev = (f"DDL failed with 159 \"State update to version N is not finished{shape}\" "
+                  "(sampled message; this bundle has no exact count)")
+        # The stuck replica retries the same step every few seconds, so its
+        # counter for one code is far above the others and was last raised
+        # just before collection. A cumulative counter cannot show growth —
+        # only that it was raised recently and how often since start.
+        collected = parse_dt((read_jsonl(first("system.version_*.jsonl", base)) or [{}])[0].get("collected_at"))
+        if collected:
+            recent = [r for r in errs if (num(r.get("value")) or 0) >= 100 and parse_dt(r.get("last_error_time"))
+                      and 0 <= (collected - parse_dt(r.get("last_error_time"))).total_seconds() <= 600]
+            recent.sort(key=lambda r: -(num(r.get("value")) or 0))
+            if recent:
+                ev += ("; raised within 10 min of collection: " +
+                       ", ".join(f"{r.get('hostname') or 'this node'} {r.get('name')} ×{int(num(r.get('value')) or 0)} since start"
+                                 for r in recent[:3]))
+        add("warning", "ddl", "one replica cannot apply the replicated catalog state — every DDL waits for it", ev +
+            " — system.query_log_exceptions_1_day, system.errors; restart that replica for a stuck MV/column step, escalate when the step is rejected (P-71)", "HC-3.27/P-71")
+
+    # P-72 — an access check that now also runs on internal / remote legs.
+    hits = []
+    for r in read_jsonl(first("system.dictionaries_*.jsonl", base)):
+        if "Refusing to forward a query over the cluster secret" in str(r.get("last_exception") or ""):
+            hits.append(f"dictionary {r.get('database')}.{r.get('name')}: cluster secret refused (516)")
+    for r in read_jsonl(first("system.view_refreshes_*.jsonl", base)):
+        e = str(r.get("exception") or "")
+        if "IP_ADDRESS_NOT_ALLOWED" in e or "Code: 195" in e:
+            hits.append(f"refreshable view {r.get('database')}.{r.get('view')}: IP_ADDRESS_NOT_ALLOWED on a remote read (definer host restriction)")
+    # system.errors keeps its last message until a restart: only a denial
+    # raised in the day before collection is part of a current regression;
+    # an older one is reported as history, with its time.
+    collected = parse_dt((read_jsonl(first("system.version_*.jsonl", base)) or [{}])[0].get("collected_at"))
+    history = []
+    for r in errs:
+        if num(r.get("code")) == 497 and "dictGet" in str(r.get("last_error_message") or ""):
+            last = parse_dt(r.get("last_error_time"))
+            line = f"ACCESS_DENIED ×{int(num(r.get('value')) or 0)} since start asking for dictGet, last at {r.get('last_error_time')}"
+            if collected and last and (collected - last).total_seconds() > 86400:
+                history.append(line)
+            else:
+                hits.append(line + " (tables with dictGet ALIAS columns)")
+    if history and not hits:
+        add("info", "access", "an older dictGet access denial is still in system.errors (cumulative since start)",
+            "; ".join(history[:3]) + " — not raised in the last day; if reads of a dictGet ALIAS table failed then, see P-72", "HC-1.6/P-72")
+    if hits:
+        add("warning", "access", "objects that worked now fail an access check — consistent with a check tightened in a minor build",
+            "; ".join(hits[:5]) + f" — server version {version}; compare the first failure time with the last upgrade (P-72)", "HC-1.6/P-72")
+
+    # P-73 — deduplicated async inserts on SharedMergeTree.
+    # SharedMergeTree as analyse() decides it: the server's cloud_mode, else
+    # Shared* tables — the collection mode says nothing about the engine.
+    settings = read_jsonl(first("system.settings_*.jsonl", base))
+    smt = (any(r.get("name") == "cloud_mode" and str(r.get("value")) in ("1", "true") for r in settings)
+           or any(str(r.get("engine", "")).startswith("Shared") for r in read_jsonl(first("system.tables_*.jsonl", base))))
+    ev = read_jsonl(first("system.events_*.jsonl", base))
+    dup = sum(num(r.get("value")) or 0 for r in ev if r.get("event") == "DuplicatedAsyncInserts")
+    total = sum(num(r.get("value")) or 0 for r in ev if r.get("event") == "AsyncInsertQuery")
+    if dup and smt:
+        add("info", "inserts", f"{int(dup)} async insert(s) deduplicated since start" + (f" (of {int(total)})" if total else ""),
+            "system.events DuplicatedAsyncInserts — normal for client retries; if a TRUNCATE / DROP PARTITION ran shortly before and "
+            "rows are missing, a replica's dedup cache may be stale (P-73)", "HC-7.10/P-73")
+
+    # P-74 — a cache cannot legitimately hold more than the data that exists.
+    met = read_jsonl(first("system.metrics_*.jsonl", base))
+    asy = read_jsonl(first("system.asynchronous_metrics_*.jsonl", base))
+    def per_host(rows, name):
+        out = {}
+        for r in rows:
+            if r.get("metric") == name and num(r.get("value")) is not None:
+                out[r.get("hostname") or ""] = num(r.get("value"))
+        return out
+    cache, elems, data = per_host(met, "FilesystemCacheSize"), per_host(met, "FilesystemCacheElements"), per_host(asy, "TotalBytesOfMergeTreeTables")
+    for host, c in sorted(cache.items(), key=lambda kv: -kv[1]):
+        d = data.get(host)
+        if d is not None and c >= 10 * (1 << 30) and c > d:  # 0 is measured: no data left at all
+            who = f" on {host}" if host else ""
+            e = elems.get(host)
+            # Information, not a warning: the cache also holds external S3
+            # data (s3() reads, S3 / Iceberg tables) that
+            # TotalBytesOfMergeTreeTables does not count.
+            add("info", "cache", f"filesystem cache holds {human(c)}{who} — more than all {human(d)} of MergeTree data on the server",
+                (f"{int(e):,} elements; " if e else "") + "system.metrics FilesystemCacheSize vs system.asynchronous_metrics "
+                "TotalBytesOfMergeTreeTables — consistent with entries for parts another replica removed (P-74) unless external "
+                "S3 data is read through this cache; check that before capping max_elements", "HC-4.11/P-74")
+            break
+
+
 def lag_and_schedule_pool_checks(base: str, add) -> None:
     """HC-3.24 (replication delay per host per hour) and HC-3.25 (schedule
     pool task types)."""
@@ -1895,6 +2006,7 @@ def analyse(base: str):
     lag_and_schedule_pool_checks(base, add)
     distribution_queue_checks(base, add)
     memory_checks(base, add)
+    cloud_patterns_checks(base, add)
     config_merge_checks(base, add)
     th = read_jsonl(first("system.text_log_histogram_1_day_*.jsonl", base))
     if th:

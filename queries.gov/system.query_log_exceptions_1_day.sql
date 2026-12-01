@@ -11,8 +11,11 @@ SELECT
     toStartOfHour(event_time)  AS time,
     type,
     exception_code,
-    count()                    AS count
-FROM system.query_log
+    count()                    AS count,
+    -- DDL that timed out waiting for a replica to apply the replicated
+    -- catalog state (P-71): counted exactly, not inferred from the sample.
+    countIf(ql.exception LIKE '%is not finished on % of % hosts%') AS catalog_state_timeouts
+FROM system.query_log AS ql
 WHERE event_time > {from:1d} AND event_time <= {to:now}
   AND exception_code != 0
 GROUP BY time, type, exception_code
