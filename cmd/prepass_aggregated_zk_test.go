@@ -29,7 +29,9 @@ func runPrepassAZL(t *testing.T, files map[string][]map[string]any) string {
 	if err := os.MkdirAll(b, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	files["system.version"] = []map[string]any{{"version": "26.7.1.1"}}
+	if _, ok := files["system.version"]; !ok {
+		files["system.version"] = []map[string]any{{"version": "26.7.1.1"}}
+	}
 	for name, rows := range files {
 		var sb strings.Builder
 		for _, r := range rows {
