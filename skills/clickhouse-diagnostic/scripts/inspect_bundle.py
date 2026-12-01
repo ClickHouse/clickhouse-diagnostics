@@ -710,23 +710,33 @@ def cloud_patterns_checks(base: str, add) -> None:
     errs = read_jsonl(first("system.errors_*.jsonl", base))
 
     # P-71 — every DDL waits for the replica that cannot apply the state.
+    # The collector keeps one sample message per hour, type and code, so the
+    # count comes from catalog_state_timeouts (exact); bundles without that
+    # column only show that at least one sampled message matched.
     ex = read_jsonl(first("system.query_log_exceptions_1_day_*.jsonl", base))
-    stuck = [(r, _CATALOG_STUCK_RE.search(str(r.get("exception") or ""))) for r in ex]
-    stuck = [(r, m) for r, m in stuck if m]
-    if stuck:
-        n = sum(num(r.get("count")) or 1 for r, _ in stuck)
-        m = stuck[-1][1]
-        ev = f"{n} DDL failed in the last day with 159 \"State update to version N is not finished on {m.group(1)} of {m.group(2)} hosts\""
-        # The stuck replica retries the same step every few seconds: its
-        # system.errors counter for one code is far above everyone else's
-        # and was last raised just before collection.
-        recent = [r for r in errs if (num(r.get("value")) or 0) >= 100 and r.get("last_error_time")]
-        if recent:
-            last = max(str(r.get("last_error_time")) for r in recent)
-            hot = sorted((r for r in recent if str(r.get("last_error_time")) >= last[:15]),
-                         key=lambda r: -(num(r.get("value")) or 0))[:3]
-            if hot:
-                ev += "; climbing now: " + ", ".join(f"{r.get('hostname') or 'this node'} {r.get('name')} ×{int(num(r.get('value')) or 0)}" for r in hot)
+    exact = sum(num(r.get("catalog_state_timeouts")) or 0 for r in ex)
+    sampled = [m for m in (_CATALOG_STUCK_RE.search(str(r.get("exception") or "")) for r in ex) if m]
+    has_col = any("catalog_state_timeouts" in r for r in ex)
+    if exact or (sampled and not has_col):
+        shape = f" on {sampled[-1].group(1)} of {sampled[-1].group(2)} hosts" if sampled else ""
+        if exact:
+            ev = f"{int(exact)} DDL failed in the last day with 159 \"State update to version N is not finished{shape}\""
+        else:
+            ev = (f"DDL failed with 159 \"State update to version N is not finished{shape}\" "
+                  "(sampled message; this bundle has no exact count)")
+        # The stuck replica retries the same step every few seconds, so its
+        # counter for one code is far above the others and was last raised
+        # just before collection. A cumulative counter cannot show growth —
+        # only that it was raised recently and how often since start.
+        collected = parse_dt((read_jsonl(first("system.version_*.jsonl", base)) or [{}])[0].get("collected_at"))
+        if collected:
+            recent = [r for r in errs if (num(r.get("value")) or 0) >= 100 and parse_dt(r.get("last_error_time"))
+                      and 0 <= (collected - parse_dt(r.get("last_error_time"))).total_seconds() <= 600]
+            recent.sort(key=lambda r: -(num(r.get("value")) or 0))
+            if recent:
+                ev += ("; raised within 10 min of collection: " +
+                       ", ".join(f"{r.get('hostname') or 'this node'} {r.get('name')} ×{int(num(r.get('value')) or 0)} since start"
+                                 for r in recent[:3]))
         add("warning", "ddl", "one replica cannot apply the replicated catalog state — every DDL waits for it", ev +
             " — system.query_log_exceptions_1_day, system.errors; restart that replica for a stuck MV/column step, escalate when the step is rejected (P-71)", "HC-3.27/P-71")
 
@@ -769,7 +779,7 @@ def cloud_patterns_checks(base: str, add) -> None:
     cache, elems, data = per_host(met, "FilesystemCacheSize"), per_host(met, "FilesystemCacheElements"), per_host(asy, "TotalBytesOfMergeTreeTables")
     for host, c in sorted(cache.items(), key=lambda kv: -kv[1]):
         d = data.get(host)
-        if d and c >= 10 * (1 << 30) and c > d:
+        if d is not None and c >= 10 * (1 << 30) and c > d:  # 0 is measured: no data left at all
             who = f" on {host}" if host else ""
             e = elems.get(host)
             add("warning", "cache", f"filesystem cache holds {human(c)}{who} — more than all {human(d)} of MergeTree data on the server",

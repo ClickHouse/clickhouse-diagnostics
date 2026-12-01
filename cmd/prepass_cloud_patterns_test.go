@@ -9,26 +9,45 @@ import (
 // P-71: one replica cannot apply the replicated catalog state, so every DDL
 // on the service times out waiting for it.
 func TestInspectBundle_CatalogStateStuck(t *testing.T) {
+	ver := []map[string]any{{"version": "26.7.1.1", "collected_at": "2026-10-29 12:00:00"}}
+	// The exact count is the collector's column, not the hour bucket's
+	// count: 3 of these 14 timeouts were the catalog's, the rest ordinary.
 	ex := []map[string]any{
-		{"time": "2026-10-29 10:00:00", "type": "ExceptionBeforeStart", "exception_code": 159, "count": 14,
-			"exception": "Code: 159. DB::Exception: Timeout exceeded: State update to version 4711 is not finished on 1 of 2 hosts. (TIMEOUT_EXCEEDED)"},
-		{"time": "2026-10-29 11:00:00", "type": "ExceptionBeforeStart", "exception_code": 159, "count": 9,
-			"exception": "Code: 159. DB::Exception: Timeout exceeded: State update to version 4712 is not finished on 1 of 2 hosts. (TIMEOUT_EXCEEDED)"},
-		{"time": "2026-10-29 11:00:00", "type": "ExceptionWhileProcessing", "exception_code": 159, "count": 3,
+		{"time": "2026-10-29 10:00:00", "type": "ExceptionBeforeStart", "exception_code": 159, "count": 14, "catalog_state_timeouts": 3,
 			"exception": "Code: 159. DB::Exception: Timeout exceeded: elapsed 30 seconds. (TIMEOUT_EXCEEDED)"},
+		{"time": "2026-10-29 11:00:00", "type": "ExceptionBeforeStart", "exception_code": 159, "count": 9, "catalog_state_timeouts": 9,
+			"exception": "Code: 159. DB::Exception: Timeout exceeded: State update to version 4712 is not finished on 1 of 2 hosts. (TIMEOUT_EXCEEDED)"},
 	}
 	errs := []map[string]any{
 		{"hostname": "node-a", "name": "NO_SUCH_COLUMN_IN_TABLE", "code": 16, "value": "8640", "last_error_time": "2026-10-29 11:59:50", "last_error_message": "There is no column `x` in table"},
-		{"hostname": "node-b", "name": "NO_SUCH_COLUMN_IN_TABLE", "code": 16, "value": "2", "last_error_time": "2026-10-27 08:00:00", "last_error_message": "There is no column `y` in table"},
+		// Review: a large count last raised two days ago is not the stuck replica.
+		{"hostname": "node-c", "name": "INFINITE_LOOP", "code": 269, "value": "9000", "last_error_time": "2026-10-27 08:00:00", "last_error_message": "loop"},
+		{"hostname": "node-b", "name": "NO_SUCH_COLUMN_IN_TABLE", "code": 16, "value": "2", "last_error_time": "2026-10-29 11:59:00", "last_error_message": "There is no column `y` in table"},
 	}
-	out := runPrepassAZL(t, map[string][]map[string]any{"system.query_log_exceptions_1_day": ex, "system.errors": errs})
-	for _, want := range []string{"P-71", "23 DDL", "not finished on 1 of 2 hosts", "node-a NO_SUCH_COLUMN_IN_TABLE ×8640"} {
+	out := runPrepassAZL(t, map[string][]map[string]any{"system.version": ver, "system.query_log_exceptions_1_day": ex, "system.errors": errs})
+	for _, want := range []string{"P-71", "12 DDL failed", "not finished on 1 of 2 hosts", "raised within 10 min of collection: node-a NO_SUCH_COLUMN_IN_TABLE ×8640 since start"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("pre-pass lacks %q:\n%s", want, out)
 		}
 	}
-	if strings.Contains(out, "node-b NO_SUCH") {
-		t.Errorf("a host with 2 old errors is named as the stuck replica:\n%s", out)
+	for _, bad := range []string{"node-c", "node-b NO_SUCH", "23 DDL", "climbing"} {
+		if strings.Contains(out, bad) {
+			t.Errorf("pre-pass says %q:\n%s", bad, out)
+		}
+	}
+
+	// A bundle collected before the exact count: only the sampled message.
+	old := []map[string]any{{"time": "2026-10-29 11:00:00", "type": "ExceptionBeforeStart", "exception_code": 159, "count": 100,
+		"exception": "Code: 159. DB::Exception: Timeout exceeded: State update to version 4712 is not finished on 1 of 2 hosts. (TIMEOUT_EXCEEDED)"}}
+	out = runPrepassAZL(t, map[string][]map[string]any{"system.query_log_exceptions_1_day": old})
+	if !strings.Contains(out, "sampled message; this bundle has no exact count") || strings.Contains(out, "100 DDL") {
+		t.Errorf("old bundle: want the sampled wording, never the bucket's count:\n%s", out)
+	}
+	// With the column present and zero, a sampled match is not enough.
+	zero := []map[string]any{{"time": "2026-10-29 11:00:00", "exception_code": 159, "count": 5, "catalog_state_timeouts": 0,
+		"exception": "Code: 159. State update to version 1 is not finished on 1 of 2 hosts"}}
+	if out := runPrepassAZL(t, map[string][]map[string]any{"system.query_log_exceptions_1_day": zero}); strings.Contains(out, "P-71") {
+		t.Errorf("an exact zero is overruled by the sample:\n%s", out)
 	}
 }
 
@@ -73,6 +92,18 @@ func TestInspectBundle_FilesystemCacheDeadEntries(t *testing.T) {
 	}
 	if out := runPrepassAZL(t, bundle(20)); strings.Contains(out, "P-74") {
 		t.Errorf("a cache smaller than the data is reported:\n%s", out)
+	}
+	// Review: no MergeTree data left at all is measured, not missing.
+	none := bundle(94)
+	none["system.asynchronous_metrics"] = []map[string]any{{"metric": "TotalBytesOfMergeTreeTables", "value": "0"}}
+	if out := runPrepassAZL(t, none); !strings.Contains(out, "P-74") {
+		t.Errorf("a 94 GB cache with no data is not reported:\n%s", out)
+	}
+	// And an absent metric is still not a finding.
+	absent := bundle(94)
+	delete(absent, "system.asynchronous_metrics")
+	if out := runPrepassAZL(t, absent); strings.Contains(out, "P-74") {
+		t.Errorf("reported without the data metric:\n%s", out)
 	}
 }
 

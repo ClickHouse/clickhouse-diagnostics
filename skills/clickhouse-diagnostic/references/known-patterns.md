@@ -477,7 +477,7 @@ Language rule when you match a pattern: "the evidence is **consistent with** P-n
 **You see:** missing rows the client says were inserted; `asynchronous_insert_log` status `Ok` for the flush with no matching NewPart in `part_log`; `system.events` `DuplicatedAsyncInserts` / `DuplicatedInsertedBlocks` growing (HC-7.10); a TRUNCATE, DROP PARTITION or REPLACE PARTITION in `query_log` shortly before, run on another replica.
 **Usually means:** on SharedMergeTree a replica's in-memory deduplication cache still holds the hashes of data that was removed elsewhere, so a re-insert of the same content is dropped as a duplicate.
 **Verify:** match the insert's `query_id` with `part_log` NewPart; confirm the removal ran before it and on which host.
-**Fix / mitigation:** for re-inserts after a removal, `insert_deduplicate = 0` or a fresh `insert_deduplication_token`; re-insert what was lost. Escalate with the timeline.
+**Fix / mitigation:** for re-inserts after a removal, turn deduplication off for that insert — `deduplicate_insert = 'disable'`, which overrides both `insert_deduplicate` and `async_insert_deduplicate` (as in P-62); on builds without it, `async_insert_deduplicate = 0` (`insert_deduplicate` covers synchronous inserts only) — or give the insert a fresh `insert_deduplication_token`; re-insert what was lost. Escalate with the timeline.
 **Not to be confused with:** P-33 (missing or duplicated rows for other reasons — MVs, non-deterministic inserts); ordinary retry deduplication, which is correct.
 **Public references:** docs → insert deduplication, `insert_deduplication_token`, async inserts.
 

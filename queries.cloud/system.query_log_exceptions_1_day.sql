@@ -11,8 +11,12 @@ SELECT
     type,
     exception_code,
     count()                    AS count,
+    -- DDL that timed out waiting for a replica to apply the replicated
+    -- catalog state (P-71): counted exactly, not inferred from the sample.
+    -- ql.exception, not exception: that name is the any() alias below.
+    countIf(ql.exception LIKE '%is not finished on % of % hosts%') AS catalog_state_timeouts,
     any(exception)             AS exception
-FROM clusterAllReplicas(default, system.query_log)
+FROM clusterAllReplicas(default, system.query_log) AS ql
 WHERE event_time > {from:1d} AND event_time <= {to:now}
   AND exception_code != 0
 GROUP BY time, type, exception_code
