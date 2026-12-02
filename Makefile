@@ -53,6 +53,14 @@ clean:
 test:
 	go test -v ./...
 
+# Regenerate the security manifest (docs/security-manifest.{md,json}): an
+# offline inventory of every query, table, column, path and connection the
+# tool uses. TestSecurityManifestIsCurrent fails until this is re-run after a
+# change to queries, alerts, flags or collectors.
+.PHONY: manifest
+manifest:
+	go run $(CMD_DIR) manifest -out-dir docs
+
 # Format code
 .PHONY: fmt
 fmt:
@@ -116,6 +124,7 @@ help:
 	@echo "Available commands:"
 	@echo "  deps      - Download and tidy dependencies"
 	@echo "  build     - Build the application"
+	@echo "  manifest  - Regenerate docs/security-manifest.{md,json}"
 	@echo "  run       - Build and run the application"
 	@echo "  setup     - Copy example queries to queries directory"
 	@echo "  clean     - Clean build artifacts and output files"
