@@ -20,6 +20,7 @@ import (
 	"clickhouse-diagnostic/internal/hostinfo"
 	"clickhouse-diagnostic/internal/keeper"
 	"clickhouse-diagnostic/internal/logfiles"
+	"clickhouse-diagnostic/internal/manifest"
 	"clickhouse-diagnostic/internal/query"
 	"clickhouse-diagnostic/internal/runlog"
 	"clickhouse-diagnostic/internal/version"
@@ -88,6 +89,12 @@ func main() {
 	collectFlag := flag.String("collect", "auto", "How much to collect: auto (default) probes the server's load first and collects only the essential, cheap tables — with 1-day windows, a 30 s per-query timeout and gentle query settings — when it is struggling (slow to answer, near max_concurrent_queries or its memory limit, high load, read-only replicas), and switches to essential mid-run if queries start timing out; essential forces that; full always collects everything")
 	timeBudgetFlag := flag.Duration("time-budget", 0, "Overall limit for the collectors; whatever has not run by then is skipped and listed in execution_log.txt. Default: none for a full collection, 3m for an essential one")
 	dryRunFlag := flag.Bool("dry-run", false, "List every query the tool would execute (with the system tables each touches and an EXPLAIN ESTIMATE per SELECT) and exit. Does NOT write results or create an archive. EXPLAIN ESTIMATE is a read-only metadata query — it reports the rows/marks/parts the SELECT WOULD scan without reading any data.")
+
+	// `clickhouse-diagnostic manifest` writes the offline security manifest
+	// (internal/manifest); it lists the flags defined above.
+	if len(os.Args) > 1 && os.Args[1] == "manifest" {
+		os.Exit(manifest.Main(os.Args[2:], flag.CommandLine, os.Stdout, os.Stderr))
+	}
 
 	// Parse command line flags
 	flag.Parse()
