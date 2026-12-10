@@ -47,7 +47,7 @@ func TestInspectBundle_Backups(t *testing.T) {
 		"P-76",
 		"HC-12.2", "killed", "S3('bucket/k1')",
 		"HC-12.3", "no successful backup since 2026-10-26 04:00:00",
-		"HC-12.4", "2 successful backup(s)", "p50 40m0s", "max 1h0m0s",
+		"HC-12.4", "2 successful backup(s), 2 failed, 0 running", "p50 40m0s", "max 1h0m0s",
 		"backup_threads = 4",
 	} {
 		if !strings.Contains(out, want) {
@@ -68,6 +68,26 @@ func TestInspectBundle_Backups(t *testing.T) {
 	})
 	if !strings.Contains(out, "1 backup/restore failure(s)") || !strings.Contains(out, "598 after 400ms") {
 		t.Errorf("an unflushed failure is not counted:\n%s", out)
+	}
+
+	// Cloud: a 1 TB service backed up in seconds (server-side copies) and one
+	// running now. The running one is not a failure, and a size / duration
+	// "throughput" of hundreds of GiB/s is not shown.
+	out = runPrepassAZL(t, map[string][]map[string]any{
+		"system.version": ver,
+		"system.backup_log_30_days": {
+			bkOp("c1", "backup", "BACKUP_CREATED", "0", "", "2026-10-25 05:00:00.000000", "2026-10-25 05:00:03.000000", 3000, "1099687988703"),
+			bkOp("c2", "backup", "CREATING_BACKUP", "0", "", "2026-10-29 11:58:00.000000", "", -1, "0"),
+		},
+		"system.backups": {{"id": "c2", "name": "S3('bucket/c2')", "status": "CREATING_BACKUP", "start_time": "2026-10-29 11:58:00.000000", "end_time": "", "total_size": "100000000000"}},
+	})
+	for _, want := range []string{"1 successful backup(s), 0 failed, 1 running", "1 running now", "server-side copies"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("cloud backups: pre-pass lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "GiB/s") || strings.Contains(out, "TiB/s") {
+		t.Errorf("cloud backups: an impossible throughput is shown:\n%s", out)
 	}
 
 	// No backup_log yet: merge() finds no table (code 36) — information,

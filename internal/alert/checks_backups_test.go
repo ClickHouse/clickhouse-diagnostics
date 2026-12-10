@@ -70,6 +70,23 @@ func TestCheck_BackupStuck(t *testing.T) {
 		}
 	}
 
+	// Cloud: backup_log names the host by its FQDN, system.backups (hostName())
+	// by its short name. The running backup on h2 is judged by h2's own
+	// history (10 GB → 4 h), not by h1's 2 TB.
+	rows = runCheck(t, "backup_stuck", "cloud", fixture(t, map[string][]row{"system.version": bkVersion(),
+		"system.backup_log_30_days": {
+			{"hostname": "h1.svc.local", "id": "a", "operation": "backup", "final_status": "BACKUP_CREATED", "total_size": "2000000000000",
+				"start_time": "2026-10-28 00:00:00.000000", "end_time": "2026-10-28 06:00:00.000000"},
+			{"hostname": "h2.svc.local", "id": "b", "operation": "backup", "final_status": "BACKUP_CREATED", "total_size": "10000000000",
+				"start_time": "2026-10-28 00:00:00.000000", "end_time": "2026-10-28 00:10:00.000000"},
+		},
+		"system.backups": {
+			{"hostname": "h2", "id": "c", "name": "S3('b/c')", "status": "CREATING_BACKUP", "start_time": "2026-10-29 07:00:00.000000", "total_size": "100000000000"},
+		}}))
+	if len(rows) != 1 || rows[0]["state"] != "stuck" || rows[0]["limit"] != "4h0m0s" {
+		t.Fatalf("a cloud backup is not judged by its own host's history: %v", rows)
+	}
+
 	// No history and under 1 TB written after 4 h: slow, not stuck.
 	rows = runCheck(t, "backup_stuck", "onprem", fixture(t, map[string][]row{"system.version": bkVersion(), "system.backups": {
 		{"id": "n", "name": "S3('b/new')", "status": "CREATING_BACKUP", "start_time": "2026-10-29 07:00:00.000000", "total_size": "100000000000"},

@@ -2,6 +2,7 @@ package alert
 
 import (
 	"sort"
+	"strings"
 	"time"
 
 	"clickhouse-diagnostic/internal/bundle"
@@ -100,14 +101,15 @@ func checkBackupStuck(b *bundle.Bundle, mode string) ([]row, error) {
 	}
 	// Largest successful backup per host in the window: the expected size
 	// of a running one.
-	// Keyed by host; "" holds the largest over every host, for onprem / gov
-	// running rows, which carry no hostname (one node).
+	// Keyed by short host name: backup_log carries the FQDN, a cloud
+	// system.backups row hostName(). "" holds the largest over every host,
+	// for onprem / gov running rows, which carry no hostname (one node).
 	history := map[string]uint64{}
 	for _, r := range ops {
 		if r.Str("final_status") != "BACKUP_CREATED" {
 			continue
 		}
-		for _, k := range []string{r.Str("hostname"), ""} {
+		for _, k := range []string{shortHost(r.Str("hostname")), ""} {
 			if v, ok := history[k]; !ok || r.Uint("total_size") > v {
 				history[k] = r.Uint("total_size")
 			}
@@ -134,7 +136,7 @@ func checkBackupStuck(b *bundle.Bundle, mode string) ([]row, error) {
 		elapsed := now.Sub(start)
 		size, known := r.Uint("total_size"), st == "RESTORING"
 		if st == "CREATING_BACKUP" {
-			hist, has := history[r.Str("hostname")]
+			hist, has := history[shortHost(r.Str("hostname"))]
 			if !has {
 				hist, has = history[""]
 			}
@@ -184,6 +186,14 @@ func checkBackupStuck(b *bundle.Bundle, mode string) ([]row, error) {
 		out = out[:50]
 	}
 	return out, nil
+}
+
+// shortHost is a host name up to its first dot.
+func shortHost(h string) string {
+	if i := strings.IndexByte(h, '.'); i > 0 {
+		return h[:i]
+	}
+	return h
 }
 
 func progressText(r bundle.Row) string {

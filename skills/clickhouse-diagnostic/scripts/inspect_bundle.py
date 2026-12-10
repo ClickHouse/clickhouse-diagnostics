@@ -926,16 +926,30 @@ def backup_checks(base: str, add) -> None:
     if backups and collected and (last is None or (collected - last).total_seconds() > 48 * 3600):
         since = f"since {last:%Y-%m-%d %H:%M:%S}" if last else "in the window"
         nfail = sum(1 for r in backups if r.get("final_status") == "BACKUP_FAILED" and (last is None or (parse_dt(r.get("end_time")) or last) > last))
-        add("warning", "backups", f"no successful backup {since} — {nfail} failed after it", f"{src} BACKUP_CREATED end_time", "HC-12.3")
+        nrun = sum(1 for r in now_rows if r.get("status") == "CREATING_BACKUP")
+        add("warning", "backups", f"no successful backup {since} — {nfail} failed after it" + (f"; {nrun} running now" if nrun else ""),
+            f"{src} BACKUP_CREATED end_time" + (", system.backups status" if nrun else ""), "HC-12.3")
 
     # HC-12.4 — timings and sizes of the successful ones.
     durs = sorted(d for d in (dur(r) for r in ok) if d is not None and d >= 0)
     if durs:
         p50 = durs[(len(durs) - 1) // 2]
         rates = sorted((num(r.get("total_size")) or 0) / d for r, d in ((r, dur(r)) for r in ok) if d and d > 0)
-        rate = f", median {human(rates[(len(rates) - 1) // 2])}/s" if rates else ""
+        # total_size is the backup's logical size: server-side copies and
+        # files taken from a base backup count in full, so size / duration
+        # can be far above any network (a Cloud service backs up 1 TB in
+        # seconds). Above 5 GiB/s it is not shown.
+        med = rates[(len(rates) - 1) // 2] if rates else None
+        if med is None:
+            rate = ""
+        elif med <= 5 * 1024 ** 3:
+            rate = f", median {human(med)}/s"
+        else:
+            rate = ", throughput not shown (total_size counts server-side copies and base-backup files, not bytes moved)"
         restores = sum(1 for r in ops if r.get("operation") == "restore")
-        add("info", "backups", f"{len(ok)} successful backup(s), {len(backups) - len(ok)} not, {restores} restore(s) in the window",
+        nfailed = sum(1 for r in backups if r.get("final_status") == "BACKUP_FAILED")
+        nrun = len({r.get("id") for r in now_rows if r.get("status") == "CREATING_BACKUP"})
+        add("info", "backups", f"{len(ok)} successful backup(s), {nfailed} failed, {nrun} running, {restores} restore(s) in the window",
             f"duration p50 {human_s(p50)}, max {human_s(durs[-1])}{rate}; last success {last:%Y-%m-%d %H:%M:%S} — {src}", "HC-12.4")
 
     # Settings that decided slow backups: a stale low backup_threads.
