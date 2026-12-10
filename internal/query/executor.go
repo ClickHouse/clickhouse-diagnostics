@@ -188,6 +188,18 @@ func (e *Executor) ExecuteQueries(queries map[string]internal.QueryFile, outputD
 			skippedCount++
 			continue
 		}
+		// The backup look is a query of its own: it may have spent the
+		// budget, or timed out and switched the run to essential.
+		if e.watch.OverBudget() {
+			e.skip(query, fmt.Sprintf("time budget (%v) spent before it ran", e.watch.Budget()))
+			skippedCount++
+			continue
+		}
+		if tripped, why := e.watch.Tripped(); tripped && oq.tier != TierEssential {
+			e.skip(query, "essential collection: "+why)
+			skippedCount++
+			continue
+		}
 		started := time.Now()
 		e.observed = false
 		err := e.executeQuery(query, finalOutputDir, timestamp)
@@ -265,7 +277,8 @@ func (e *Executor) executeQuery(query internal.QueryFile, outputDir, timestamp s
 		return sqlText, nil
 	}
 	// An essential collection caps every default window; a collector that
-	// declares `-- essential-lookback: <d>` keeps that much instead.
+	// declares `-- essential-lookback: <d>` reads that much instead, longer
+	// or shorter than the cap.
 	lookback := e.lookback()
 	if lookback > 0 {
 		d, err := ParseEssentialLookback(string(queryContent))
@@ -273,7 +286,7 @@ func (e *Executor) executeQuery(query internal.QueryFile, outputDir, timestamp s
 			e.rec.Record(runlog.Entry{Stage: "collector", Name: query.Name, Source: query.DirName, Status: "failed", Rows: -1, Error: err.Error()})
 			return err
 		}
-		if d > lookback {
+		if d > 0 {
 			lookback = d
 		}
 	}

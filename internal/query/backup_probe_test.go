@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"clickhouse-diagnostic/internal"
+	"clickhouse-diagnostic/internal/collectmode"
 	"clickhouse-diagnostic/internal/runlog"
 	"clickhouse-diagnostic/pkg"
 )
@@ -100,6 +101,54 @@ func TestExecutor_BackupProbe(t *testing.T) {
 				}
 			}
 		})
+	}
+
+	// Review: the look is a query like any other. A timeout is shown to the
+	// watchdog — an auto collection switches to essential, so the full-tier
+	// collectors after it are skipped — and the look is not retried.
+	{
+		var mu sync.Mutex
+		sent := map[string]bool{}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			q := string(b)
+			mu.Lock()
+			defer mu.Unlock()
+			if strings.Contains(q, "system.tables") {
+				http.Error(w, "Code: 159. DB::Exception: Timeout exceeded: elapsed 30 seconds. (TIMEOUT_EXCEEDED)", http.StatusInternalServerError)
+				return
+			}
+			for _, n := range []string{"bk_log", "bk_now", "other"} {
+				if strings.Contains(q, n) {
+					sent[n] = true
+				}
+			}
+			_, _ = w.Write([]byte("{\"x\":1}\n"))
+		}))
+		defer srv.Close()
+		host, port, _ := strings.Cut(strings.TrimPrefix(srv.URL, "http://"), ":")
+		dir := t.TempDir()
+		qs := map[string]internal.QueryFile{}
+		for n, body := range map[string]string{
+			"system.backup_log_30_days.sql": "-- tier: essential\nSELECT 1 AS bk_log FROM system.one",
+			"system.backups.sql":            "-- tier: essential\nSELECT 1 AS bk_now FROM system.one",
+			"system.other.sql":              "SELECT 1 AS other FROM system.one",
+		} {
+			p := filepath.Join(dir, n)
+			_ = os.WriteFile(p, []byte(body), 0o644)
+			qs[n] = internal.QueryFile{Name: n, FullPath: p}
+		}
+		w := collectmode.NewWatchdog(0)
+		client := pkg.NewClickHouseClient("http", host, port, "", "")
+		if _, err := NewExecutor(client).WithMode("onprem").WithRecorder(runlog.New()).WithWatchdog(w).ExecuteQueries(qs, t.TempDir()); err != nil {
+			t.Fatal(err)
+		}
+		if tripped, why := w.Tripped(); !tripped || !strings.Contains(why, "system.tables") {
+			t.Errorf("a timed-out look did not switch the run to essential: %v %q", tripped, why)
+		}
+		if !sent["bk_log"] || !sent["bk_now"] || sent["other"] {
+			t.Errorf("after the timeout: ran %v, want both backup collectors (essential) and not the full-tier one", sent)
+		}
 	}
 
 	// No backup collector selected: system.tables is not looked at.
