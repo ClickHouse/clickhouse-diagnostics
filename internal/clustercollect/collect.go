@@ -537,7 +537,7 @@ func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	collectFrom := fs.String("collect-from", "here", "here | each-node")
 	mode := fs.String("mode", "onprem", "clickhouse-diagnostic -mode: onprem | gov (gov needs -- -salt <salt>)")
 	outputDir := fs.String("output-dir", "", "where the bundles go (default ./cluster_bundles_<timestamp>)")
-	timeout := fs.Duration("timeout", 30*time.Minute, "time allowed per host")
+	timeout := fs.Duration("timeout", 30*time.Minute, "time allowed per host, upload included (a bundle written but not uploaded in time is kept, reported not uploaded)")
 	yes := fs.Bool("yes", false, "run without asking for confirmation")
 	caCert := fs.String("ca-cert", "", "PEM file of the CA that signed the servers' certificates (https); passed to every run")
 	insecure := fs.Bool("insecure", false, "do not verify the servers' TLS certificates (https); passed to every run — prefer -ca-cert")
@@ -814,8 +814,16 @@ func runOne(bin string, n Node, o Options, timeout time.Duration, stdout io.Writ
 	// bundle that did not reach S3: kept, reported "not uploaded".
 	var exitErr *exec.ExitError
 	notUploaded := o.Upload != "" && errors.As(runErr, &exitErr) && exitErr.ExitCode() == upload.ExitFailed
-	switch r.archive = newArchive(folder, before); {
-	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+	r.archive = newArchive(folder, before)
+	// -timeout covers the upload too: with a token, a run killed after its
+	// archive was written (and the archive reads to its end) is a complete
+	// bundle that did not reach S3, not a timed-out collection.
+	timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
+	if timedOut && o.Upload != "" && r.archive != "" && verifyArchive(r.archive) == nil {
+		timedOut, notUploaded = false, true
+	}
+	switch {
+	case timedOut:
 		r.status = "timed out"
 	case runErr != nil && !notUploaded:
 		r.status = "failed"

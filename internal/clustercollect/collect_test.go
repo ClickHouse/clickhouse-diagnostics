@@ -298,7 +298,8 @@ func fakeBinary(t *testing.T, failHost string) string {
 
 // fakeBinaryWith takes a behaviour per host: "down" writes nothing,
 // "truncated" leaves a cut-off archive and exits 0, "exit3" writes a valid
-// archive and exits 3.
+// archive and exits 3, "hang" writes a valid archive and never exits (an
+// upload that outlasts -timeout).
 func fakeBinaryWith(t *testing.T, behaviour map[string]string) string {
 	t.Helper()
 	if runtime.GOOS == "windows" {
@@ -328,6 +329,7 @@ a="$out/$run.tar.gz"
 tar czf "$a" -C "$tmp" "$run"
 [ "$mode" = truncated ] && { head -c 200 "$a" > "$a.cut"; mv "$a.cut" "$a"; exit 0; }
 [ "$mode" = exit3 ] && exit 3
+[ "$mode" = hang ] && exec sleep 30
 exit 0
 `
 	p := filepath.Join(t.TempDir(), "clickhouse-diagnostic")
@@ -774,5 +776,30 @@ func TestMain_UploadTokenCheckedFirst(t *testing.T) {
 	errOut.Reset()
 	if code := Main([]string{"-user", "diag", "--", "-upload", "x"}, strings.NewReader(""), &out, &errOut); code != 2 || !strings.Contains(errOut.String(), "-upload") {
 		t.Errorf("-- -upload: exit %d, %q", code, errOut.String())
+	}
+}
+
+// Review: -timeout covers the upload too. A run killed after its archive was
+// written is a complete bundle that was not uploaded — kept, not "timed out".
+func TestMain_UploadTimeoutKeepsTheArchive(t *testing.T) {
+	host, port := fakeServer(t)
+	t.Setenv(PasswordEnvVar, "pw")
+	dir := chdirTemp(t)
+	prev := executable
+	bin := fakeBinaryWith(t, map[string]string{"ch-s1r2": "hang"})
+	executable = func() (string, error) { return bin, nil }
+	t.Cleanup(func() { executable = prev })
+
+	var out, errOut bytes.Buffer
+	code := Main([]string{"-host", host, "-port", port, "-user", "diag", "-yes", "-output-dir", "bundles", "-timeout", "2s",
+		"-upload", uploadToken(t, time.Now().Add(24*time.Hour))}, strings.NewReader(""), &out, &errOut)
+	if code != 1 {
+		t.Errorf("exit = %d, want 1\n%s", code, out.String())
+	}
+	summary, _ := os.ReadFile(filepath.Join(dir, "bundles", "summary.txt"))
+	for _, line := range strings.Split(string(summary), "\n") {
+		if strings.HasPrefix(line, "ch-s1r2 ") && (!strings.Contains(line, "not uploaded") || !strings.Contains(line, ".tar.gz")) {
+			t.Errorf("ch-s1r2: %q — want not uploaded with its archive kept", line)
+		}
 	}
 }
