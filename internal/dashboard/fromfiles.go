@@ -195,6 +195,18 @@ func (g *Generator) collectFromFiles() map[string]interface{} {
 	dq, _ := g.filesRows("distributed queues", "system.distribution_queue")
 	p["distribution_queue"] = distributionQueuePanel(dq)
 
+	// ── Backups and restores (23.12+) ──
+	// backup_log is read without the banner: before a server's first backup
+	// its collector fails with code 36 (no backup_log table yet), which is
+	// "nothing to show", not a skipped panel.
+	bl, _ := g.bundle.Rows("system.backup_log_30_days")
+	bn, _ := g.filesRows("backups", "system.backups")
+	p["backups"] = backupsPanel(bl, bn)
+	p["backups_window"] = g.windowLabel("last 30 days")
+	if g.essential() && g.windowFrom.IsZero() && g.windowTo.IsZero() {
+		p["backups_window"] = "last 7 days (essential run)"
+	}
+
 	p["windows"] = map[string]string{"7d": g.windowLabel("last 7 days"), "3d": g.windowLabel("last 3 days")}
 
 	g.collectAnalysisFromFiles(p)
@@ -1492,4 +1504,132 @@ func sortBytes(r bundle.Row) uint64 {
 		return n
 	}
 	return 0
+}
+
+// backupsPanel is the Backups section: one row per backup / restore from
+// system.backup_log_30_days, completed by system.backups — the running ones
+// (with their progress) and the terminal ones backup_log has not flushed
+// yet (it flushes every 7.5 s). An operation whose log stops at its start
+// status and that is no longer running was killed. days counts outcomes per
+// day (running ones have none yet); summary is the header line.
+func backupsPanel(log, now []bundle.Row) map[string]interface{} {
+	start := func(s string) bool { return s == "CREATING_BACKUP" || s == "RESTORING" }
+	trim := func(s string) string {
+		if len(s) > 19 {
+			return s[:19]
+		}
+		return s
+	}
+	running := map[string]bundle.Row{}
+	inLog := map[string]bool{}
+	for _, r := range log {
+		inLog[r.Str("id")] = true
+	}
+	for _, r := range now {
+		if start(r.Str("status")) {
+			running[r.Str("id")] = r
+		}
+	}
+	op := func(r bundle.Row, status, operation string) map[string]interface{} {
+		o := map[string]interface{}{
+			"id": r.Str("id"), "hostname": r.Str("hostname"), "name": r.Str("name"), "operation": operation, "status": status,
+			"start_time": trim(r.Str("start_time")), "end_time": trim(r.Str("end_time")),
+			"size": readableSize(float64(r.Uint("total_size"))), "error_code": r.Int("error_code"), "error": r.Str("error"),
+			"duration_s": nil, "progress": "",
+		}
+		if d := r.Str("duration_ms"); d != "" {
+			o["duration_s"] = float64(r.Int("duration_ms")) / 1000
+		} else if s, e := parseStamp(r.Str("start_time")), parseStamp(r.Str("end_time")); !s.IsZero() && !e.IsZero() {
+			o["duration_s"] = e.Sub(s).Seconds()
+		}
+		if start(status) {
+			if n := r.Uint("num_files"); status == "RESTORING" && n > 0 {
+				o["progress"] = fmt.Sprintf("%d %%", r.Uint("files_read")*100/n)
+			} else {
+				o["progress"] = readableSize(float64(r.Uint("total_size"))) + " written"
+			}
+		}
+		if o["error"] == "" && r.Int("has_error") == 1 {
+			o["error"] = "(not collected in gov)"
+		}
+		return o
+	}
+	operationOf := func(status string) string {
+		if strings.HasPrefix(status, "RESTOR") { // RESTORING, RESTORED, RESTORE_FAILED …
+			return "restore"
+		}
+		return "backup"
+	}
+	var ops rows
+	for _, r := range log {
+		status := r.Str("final_status")
+		if start(status) {
+			if live, ok := running[r.Str("id")]; ok {
+				ops = append(ops, op(live, live.Str("status"), r.Str("operation")))
+				continue
+			}
+			status = "killed"
+		}
+		ops = append(ops, op(r, status, r.Str("operation")))
+	}
+	for _, r := range now {
+		if !inLog[r.Str("id")] {
+			ops = append(ops, op(r, r.Str("status"), operationOf(r.Str("status"))))
+		}
+	}
+	sort.SliceStable(ops, func(i, j int) bool { return ops[i]["start_time"].(string) > ops[j]["start_time"].(string) })
+
+	type dayKey struct{ day, status string }
+	counts := map[dayKey]int{}
+	sum := map[string]interface{}{"last_success": "", "backups": 0, "restores": 0, "failed": 0, "running": 0, "killed": 0}
+	for _, o := range ops {
+		st := o["status"].(string)
+		if o["operation"] == "restore" {
+			sum["restores"] = sum["restores"].(int) + 1
+		} else {
+			sum["backups"] = sum["backups"].(int) + 1
+		}
+		switch {
+		case start(st):
+			sum["running"] = sum["running"].(int) + 1
+			continue
+		case st == "killed":
+			sum["killed"] = sum["killed"].(int) + 1
+		case strings.HasSuffix(st, "_FAILED"):
+			sum["failed"] = sum["failed"].(int) + 1
+		case st == "BACKUP_CREATED" && o["end_time"].(string) > sum["last_success"].(string):
+			sum["last_success"] = o["end_time"]
+		}
+		if d := o["start_time"].(string); len(d) >= 10 {
+			counts[dayKey{d[:10], st}]++
+		}
+	}
+	days := rows{}
+	for k, n := range counts {
+		days = append(days, map[string]interface{}{"day": k.day, "status": k.status, "count": n})
+	}
+	sort.SliceStable(days, func(i, j int) bool {
+		if days[i]["day"] != days[j]["day"] {
+			return days[i]["day"].(string) < days[j]["day"].(string)
+		}
+		return days[i]["status"].(string) < days[j]["status"].(string)
+	})
+	if len(ops) > 200 {
+		ops = ops[:200]
+	}
+	if ops == nil {
+		ops = rows{}
+	}
+	return map[string]interface{}{"operations": ops, "days": days, "summary": sum}
+}
+
+// parseStamp reads a DateTime64 string as written in the bundle (zero time
+// when empty or malformed); both ends of an operation share the timezone.
+func parseStamp(s string) time.Time {
+	for _, layout := range []string{"2006-01-02 15:04:05.000000", "2006-01-02 15:04:05"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t
+		}
+	}
+	return time.Time{}
 }

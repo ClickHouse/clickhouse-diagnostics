@@ -1471,6 +1471,9 @@ func (g *Generator) collect() map[string]interface{} {
 	// (its Distributed columns are complete from 24.1) and the queues from
 	// system.distribution_queue (collected from 23.3, with last_exception_time).
 	p["distributed_hourly"], p["distribution_queue"] = rows{}, rows{}
+	// Backups are drawn from the collected files only (the default jsonl
+	// output); a live (native / tsv) run leaves the section hidden.
+	p["backups"], p["backups_window"] = backupsPanel(nil, nil), ""
 	if g.mode != "cloud" {
 		if g.hasColumn("metric_log", "ProfileEvent_DistributedAsyncInsertionFailures") {
 			p["distributed_hourly"] = distributedHourly(asRows(g.safeQuery("distributed_hourly",
@@ -2065,6 +2068,7 @@ footer{text-align:center;color:var(--ink-muted);font-size:var(--click-font-size-
   <a href="#sec-server-errors">Server Errors</a>
   <a href="#sec-async-inserts" id="nav-async-inserts" style="display:none">Async Inserts</a>
   <a href="#sec-distributed" id="nav-distributed" style="display:none">Distributed Inserts</a>
+  <a href="#sec-backups" id="nav-backups" style="display:none">Backups</a>
 </nav>
 
 <main>
@@ -2486,6 +2490,24 @@ footer{text-align:center;color:var(--ink-muted);font-size:var(--click-font-size-
   <div class="tbl-wrap"><div id="tbl-high-parts"></div></div>
   <div class="sub-title" style="margin-top:18px">TTL Activity (<span data-win="3d">last 7 days</span>)</div>
   <div class="tbl-wrap"><div id="tbl-ttl-activity"></div></div>
+</section>
+
+<!-- ── BACKUPS ── -->
+<section id="sec-backups" style="display:none">
+  <h2>💾 Backups &amp; Restores (<span id="backups-window"></span>)</h2>
+  <p class="host-note" id="backups-summary"></p>
+  <div class="charts-grid">
+    <div class="chart-card">
+      <h3>Operations per day, by outcome</h3>
+      <div class="chart-wrap h260"><canvas id="chart-backups-days"></canvas></div>
+    </div>
+    <div class="chart-card">
+      <h3>Duration of each backup / restore (<span id="backups-duration-unit">minutes</span>)</h3>
+      <div class="chart-wrap h260"><canvas id="chart-backups-durations"></canvas></div>
+    </div>
+  </div>
+  <h3>Operations (newest first)</h3>
+  <div class="tbl-wrap"><div id="tbl-backups"></div></div>
 </section>
 
 <!-- ── DISTRIBUTED INSERTS ── -->
@@ -4595,6 +4617,47 @@ document.addEventListener('DOMContentLoaded',function(){
       render();
     };
     render();
+  })();
+
+  // ── Backups and restores (hidden when there are none) ─────────────────
+  (function(){
+    const b=DATA.backups||{}, ops=b.operations||[], days=b.days||[], s=b.summary||{};
+    if(!ops.length)return;
+    document.getElementById('sec-backups').style.display='';
+    document.getElementById('nav-backups').style.display='';
+    document.getElementById('backups-window').textContent=DATA.backups_window||'collected window';
+    const parts=[];
+    parts.push(s.last_success?('Last successful backup: '+s.last_success):'No successful backup in the window');
+    parts.push(s.backups+' backup(s)', s.restores+' restore(s)');
+    if(s.failed)parts.push(s.failed+' failed');
+    if(s.killed)parts.push(s.killed+' killed (the log stops at its start and it is no longer running)');
+    if(s.running)parts.push(s.running+' running now');
+    document.getElementById('backups-summary').textContent=parts.join(' · ')+'.';
+    const warn=themeVar('--status-warning')||C[2];
+    const colour={BACKUP_CREATED:C[0],RESTORED:C[1],BACKUP_FAILED:warn,RESTORE_FAILED:warn,killed:C[3],BACKUP_CANCELLED:OTHER,RESTORE_CANCELLED:OTHER};
+    const labels=[...new Set(days.map(d=>d.day))].sort();
+    const statuses=[...new Set(days.map(d=>d.status))].sort();
+    mkChart(document.getElementById('chart-backups-days'),{type:'bar',
+      data:{labels,datasets:statuses.map(st=>({label:st,backgroundColor:colour[st]||OTHER,
+        data:labels.map(l=>{const r=days.find(d=>d.day===l&&d.status===st);return r?r.count:0;})}))},
+      options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{position:'top'}},
+        scales:{x:{stacked:true},y:{stacked:true,beginAtZero:true,ticks:{precision:0}}}}});
+    const done=ops.filter(o=>o.duration_s!=null).slice().reverse();
+    // The unit follows the longest operation: lab backups take milliseconds,
+    // production ones hours.
+    const longest=Math.max(0,...done.map(o=>o.duration_s));
+    const [unit,div]=longest<120?['seconds',1]:longest<5*3600?['minutes',60]:['hours',3600];
+    document.getElementById('backups-duration-unit').textContent=unit;
+    mkChart(document.getElementById('chart-backups-durations'),{type:'bar',
+      data:{labels:done.map(o=>o.start_time),datasets:[{label:unit,data:done.map(o=>+(o.duration_s/div).toFixed(3)),
+        backgroundColor:done.map(o=>colour[o.status]||OTHER)}]},
+      options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false},
+        tooltip:{callbacks:{afterBody:it=>{const o=done[it[0].dataIndex];return o.operation+' '+o.status+' · '+o.size+(o.error_code?' · code '+o.error_code:'');}}}},
+        scales:{x:{ticks:{maxTicksLimit:10,maxRotation:45}},y:{beginAtZero:true}}}});
+    const fmt=s=>s==null?'':(s<1?(s*1000).toFixed(0)+' ms':s<60?s.toFixed(1)+' s':s<3600?(s/60).toFixed(1)+' min':(s/3600).toFixed(1)+' h');
+    renderTable('tbl-backups',ops.map(o=>Object.assign({},o,{duration:fmt(o.duration_s)})),
+      ['status','operation','start_time','duration','size','progress','error_code','error','name','hostname'],
+      r=>/FAILED|killed/.test(r.status)?'alert-row':'');
   })();
 
   // ── Distributed inserts (onprem; hidden when there is nothing to show) ─
