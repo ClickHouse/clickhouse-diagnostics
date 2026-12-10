@@ -96,11 +96,34 @@ func TestInspectBundle_Backups(t *testing.T) {
 	if !strings.Contains(out, "no backup_log yet") || strings.Contains(out, "failed for another reason") {
 		t.Errorf("a missing backup_log is not read as 'no backup yet':\n%s", out)
 	}
+
+	// The collector looked at system.tables and skipped what had nothing to
+	// read: "no backups", never a gap in the evidence.
+	out = runPrepassWithEntries(t,
+		runlog.Entry{Stage: "collector", Name: "system.backup_log_30_days.sql", Source: "24.8.1.0", Status: "skipped", Rows: -1,
+			Extra: "no backup recorded: system.backup_log is absent or empty on this server"},
+		runlog.Entry{Stage: "collector", Name: "system.backups.sql", Source: "24.8.1.0", Status: "ok", Rows: 0, Extra: "system.backups_20261029_120000.jsonl"})
+	if !strings.Contains(out, "no backup recorded on this server") || strings.Contains(out, "HC-12.3") {
+		t.Errorf("a skipped backup_log is not read as 'no backups':\n%s", out)
+	}
+	// Cloud: a replica without backup_log — the history was not read.
+	out = runPrepassWithEntries(t, runlog.Entry{Stage: "collector", Name: "system.backup_log_30_days.sql", Source: "24.8.1.0", Status: "skipped", Rows: -1,
+		Extra: "1 of 3 replicas have no system.backup_log — merge() fails there, and with it the read across replicas; system.backups still shows what is running"})
+	if !strings.Contains(out, "backup history not collected") {
+		t.Errorf("a cloud replica without backup_log is not reported:\n%s", out)
+	}
 }
 
 // runPrepassWithLog builds a bundle whose execution_log.txt (written by the
 // real recorder) shows one collector failed with errText.
 func runPrepassWithLog(t *testing.T, collector, errText string) string {
+	t.Helper()
+	return runPrepassWithEntries(t, runlog.Entry{Stage: "collector", Name: collector, Source: "24.8.1.0", Status: "failed", Rows: -1, Error: errText})
+}
+
+// runPrepassWithEntries builds a bundle whose execution_log.txt (written by
+// the real recorder) holds these entries.
+func runPrepassWithEntries(t *testing.T, entries ...runlog.Entry) string {
 	t.Helper()
 	py, err := exec.LookPath("python3")
 	if err != nil {
@@ -112,7 +135,9 @@ func runPrepassWithLog(t *testing.T, collector, errText string) string {
 	}
 	_ = os.WriteFile(filepath.Join(b, "system.version_20261029_120000.jsonl"), []byte(`{"version":"26.7.1.1"}`+"\n"), 0o644)
 	rec := runlog.New()
-	rec.Record(runlog.Entry{Stage: "collector", Name: collector, Source: "24.8.1.0", Status: "failed", Rows: -1, Error: errText})
+	for _, e := range entries {
+		rec.Record(e)
+	}
 	if _, err := rec.Write(b); err != nil {
 		t.Fatal(err)
 	}

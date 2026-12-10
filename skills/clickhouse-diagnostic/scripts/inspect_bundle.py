@@ -2254,6 +2254,18 @@ def analyse(base: str):
             if no_backup_log:
                 add("info", "backups", "no backup_log yet — no BACKUP or RESTORE has run since the table was enabled (or backup_log is disabled in the server config)",
                     "execution_log.txt: " + no_backup_log[0]["name"] + " — merge() found no backup_log table; nothing to judge, not a broken collector", "HC-12")
+            # v0.12+: the collector looks at system.tables first and skips
+            # the backup collectors that have nothing to read.
+            for r in coll:
+                if r["status"] != "skipped" or not r["name"].startswith(("system.backup_log", "system.backups")):
+                    continue
+                if r["note"].startswith("no backup recorded"):
+                    if r["name"].startswith("system.backup_log"):
+                        add("info", "backups", "no backup recorded on this server — system.backup_log is absent or empty, so the backup collectors were skipped",
+                            f"execution_log.txt: {r['name']} skipped — {r['note'][:140]}", "HC-12")
+                elif "have no system.backup_log" in r["note"]:
+                    add("warning", "backups", "backup history not collected — some replicas have no system.backup_log, and the read across replicas would fail there",
+                        f"execution_log.txt: {r['name']} skipped — {r['note'][:160]}; ask for system.backup_log from the replicas that have it", "HC-12")
             absent = [r for r in failed if r not in timeouts and r not in grants and r not in no_backup_log
                       and ("Code: 60" in r["error"] or "UNKNOWN_TABLE" in r["error"] or "Code: 139" in r["error"] or "NO_ELEMENTS_IN_CONFIG" in r["error"] or "Code: 81" in r["error"])]
             if absent:

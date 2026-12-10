@@ -3,7 +3,7 @@ name: backup_stale
 title: "No successful backup in 48 hours"
 severity: warning
 description: |
-  Backups ran in the window (up to 30 days; 7 in an essential collection),
+  Backups ran in the window (up to 30 days; 10 in an essential collection),
   but none succeeded in the 48 hours before collection. The last success and
   the failures since are in the message. When backups are failing with no
   rows at all in system.backup_log, the failure is upstream of the BACKUP
