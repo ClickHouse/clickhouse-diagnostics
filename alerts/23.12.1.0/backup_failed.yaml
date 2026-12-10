@@ -35,8 +35,7 @@ query: |
     if(toString(bl.status) LIKE 'RESTORE%', 'restore', 'backup') AS operation,
     toString(bl.start_time) AS start_time, toString(bl.end_time) AS end_time,
     formatReadableTimeDelta(dateDiff('second', bl.start_time, bl.end_time)) AS duration,
-    if(position(bl.error, 'Code: ') > 0,
-       toUInt32OrZero(splitByNonAlpha(substring(bl.error, position(bl.error, 'Code: ') + 6))[1]), 0) AS error_code,
+    toUInt32OrZero(extract(bl.error, 'Code: ([0-9]+)')) AS error_code,
     substring(bl.error, 1, 300) AS error
   FROM {sys.backup_log} AS bl
   WHERE bl.status IN ('BACKUP_FAILED', 'RESTORE_FAILED')

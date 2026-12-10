@@ -1,6 +1,7 @@
 package alert
 
 import (
+	"errors"
 	"sort"
 	"strings"
 	"time"
@@ -26,6 +27,10 @@ const (
 
 	backupFailedWindow = 24 * time.Hour
 	backupStaleAfter   = 48 * time.Hour
+	// backupFlushGap: an operation in system.backups but not in backup_log
+	// counts as unflushed only if it ended this close to the window's end
+	// (backup_log flushes every 7.5 s; minutes of margin for a slow flush).
+	backupFlushGap = 5 * time.Minute
 )
 
 func backupStartStatus(s string) bool { return s == "CREATING_BACKUP" || s == "RESTORING" }
@@ -48,7 +53,8 @@ func checkBackupFailed(b *bundle.Bundle, mode string) ([]row, error) {
 	if err != nil {
 		return nil, err
 	}
-	now, loc, err := collectedAt(b)
+	// History is judged at the window's end: -to when given.
+	now, loc, err := serverClock(b)
 	if err != nil {
 		return nil, err
 	}
@@ -90,11 +96,16 @@ func checkBackupFailed(b *bundle.Bundle, mode string) ([]row, error) {
 // in the window; with no such history and under 1 TB written, a backup past
 // 4 h is reported as slow rather than stuck.
 func checkBackupStuck(b *bundle.Bundle, mode string) ([]row, error) {
-	running, errNow := b.Rows(backupsNow)
-	ops, err := backupOperations(b)
+	// Running and killed both need the in-memory list: without it nothing
+	// can be called either (a 2 TB restore 5 h in is within its limit, and
+	// age alone does not prove it was killed) — not applicable.
+	running, err := b.Rows(backupsNow)
 	if err != nil {
 		return nil, err
 	}
+	// The history only sets the size a running backup is judged by, and
+	// shows the killed ones; without it, both are simply not known.
+	ops, _ := backupOperations(b)
 	now, loc, err := collectedAt(b)
 	if err != nil {
 		return nil, err
@@ -123,16 +134,10 @@ func checkBackupStuck(b *bundle.Bundle, mode string) ([]row, error) {
 		return serverHost(b)
 	}
 	var out []row
-	live, liveID := map[string]bool{}, map[string]bool{}
 	for _, r := range running {
 		st := r.Str("status")
 		if !backupStartStatus(st) {
 			continue
-		}
-		if h := r.Str("hostname"); h != "" {
-			live[opKey(h, r.Str("id"))] = true
-		} else {
-			liveID[r.Str("id")] = true
 		}
 		start, ok := parseTime(r.Str("start_time"), loc)
 		if !ok {
@@ -165,17 +170,21 @@ func checkBackupStuck(b *bundle.Bundle, mode string) ([]row, error) {
 			"progress": progressText(r),
 		})
 	}
-	// Killed: the log stops at a start status and the operation is not in
-	// the running list. Without system.backups a killed one is told from a
-	// running one only by age.
-	for _, r := range ops {
-		if !backupStartStatus(r.Str("final_status")) || live[opKey(r.Str("hostname"), r.Str("id"))] || liveID[r.Str("id")] {
-			continue
+	// Killed: the log stops at a start status and system.backups does not
+	// know the operation at all — it is lost on restart, which is what ends
+	// such an operation (a restart, a crash, a pod drain). One it knows
+	// either runs or ended after the window's end (-to).
+	known := map[string]bool{}
+	for _, r := range running {
+		if h := r.Str("hostname"); h != "" {
+			known[opKey(h, r.Str("id"))] = true
+		} else {
+			known["|"+r.Str("id")] = true
 		}
-		if errNow != nil {
-			if start, ok := parseTime(r.Str("start_time"), loc); !ok || now.Sub(start) <= backupSmallLimit {
-				continue
-			}
+	}
+	for _, r := range ops {
+		if !backupStartStatus(r.Str("final_status")) || known[opKey(r.Str("hostname"), r.Str("id"))] || known["|"+r.Str("id")] {
+			continue
 		}
 		out = append(out, row{
 			"hostname": host(r), "state": "killed", "status": r.Str("final_status"), "name": r.Str("name"),
@@ -212,7 +221,7 @@ func checkBackupStale(b *bundle.Bundle, mode string) ([]row, error) {
 	if err != nil {
 		return nil, err
 	}
-	now, loc, err := collectedAt(b)
+	now, loc, err := serverClock(b)
 	if err != nil {
 		return nil, err
 	}
@@ -263,8 +272,15 @@ func checkBackupStale(b *bundle.Bundle, mode string) ([]row, error) {
 func backupOperations(b *bundle.Bundle) ([]bundle.Row, error) {
 	ops, errLog := b.Rows(backupLog)
 	now, errNow := b.Rows(backupsNow)
-	if errLog != nil && errNow != nil {
+	// Without the history the checks cannot say "clean" — unless there is
+	// none by design: the collector skipped backup_log because no backup was
+	// ever recorded, and then the in-memory list is all there is.
+	if errLog != nil && (errNow != nil || !nothingRecorded(errLog)) {
 		return nil, errLog
+	}
+	windowEnd, loc, err := serverClock(b)
+	if err != nil {
+		return nil, err
 	}
 	out := append([]bundle.Row{}, ops...)
 	byKey, byID := map[string]int{}, map[string][]int{}
@@ -277,6 +293,11 @@ func backupOperations(b *bundle.Bundle) ([]bundle.Row, error) {
 		if backupStartStatus(st) {
 			continue
 		}
+		// An end after the window's end (-to) is outside what was asked.
+		ended, ok := parseTime(r.Str("end_time"), loc)
+		if !ok || ended.After(windowEnd) {
+			continue
+		}
 		idx := -1
 		if h := r.Str("hostname"); h != "" {
 			if i, ok := byKey[opKey(h, r.Str("id"))]; ok {
@@ -285,29 +306,33 @@ func backupOperations(b *bundle.Bundle) ([]bundle.Row, error) {
 		} else if l := byID[r.Str("id")]; len(l) > 0 {
 			idx = l[0]
 		}
-		end := bundle.Row{}
+		// One the log does not have at all is either unflushed — it ended
+		// in the minutes before the window's end — or older than the window:
+		// system.backups keeps everything since the server started.
+		if idx < 0 && errLog == nil && windowEnd.Sub(ended) > backupFlushGap {
+			continue
+		}
+		term := bundle.Row{}
 		for k, v := range r {
-			end[k] = v
+			term[k] = v
 		}
 		op := "backup"
 		if strings.HasPrefix(st, "RESTORE") {
 			op = "restore"
 		}
-		end["operation"], end["final_status"] = op, st
-		if start, ok := parseTime(r.Str("start_time"), time.UTC); ok {
-			if e, ok := parseTime(r.Str("end_time"), time.UTC); ok {
-				end["duration_ms"] = e.Sub(start).Milliseconds()
-			}
+		term["operation"], term["final_status"] = op, st
+		if start, ok := parseTime(r.Str("start_time"), loc); ok {
+			term["duration_ms"] = ended.Sub(start).Milliseconds()
 		}
 		switch {
 		case idx < 0:
-			out = append(out, end)
+			out = append(out, term)
 		case backupStartStatus(out[idx].Str("final_status")):
 			merged := bundle.Row{}
 			for k, v := range out[idx] {
 				merged[k] = v
 			}
-			for k, v := range end {
+			for k, v := range term {
 				if k != "hostname" {
 					merged[k] = v
 				}
@@ -316,6 +341,13 @@ func backupOperations(b *bundle.Bundle) ([]bundle.Row, error) {
 		}
 	}
 	return out, nil
+}
+
+// nothingRecorded: the collector skipped backup_log because no backup was
+// ever recorded on the server (the table absent or empty everywhere).
+func nothingRecorded(err error) bool {
+	var nc *bundle.NotCollected
+	return errors.As(err, &nc) && nc.State == "skipped" && strings.HasPrefix(nc.Reason, "no backup recorded")
 }
 
 // opKey names one operation on one host.

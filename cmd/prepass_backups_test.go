@@ -116,6 +116,34 @@ func TestInspectBundle_Backups(t *testing.T) {
 		t.Errorf("a failed backup is reported as killed:\n%s", out)
 	}
 
+	// Review round 2: system.backups keeps everything since the server
+	// started — a finished operation the log does not have counts only when
+	// it ended in the minutes before collection (the flush gap). And without
+	// system.backups nothing is called killed: age alone does not prove it.
+	out = runPrepassAZL(t, map[string][]map[string]any{
+		"system.version": ver,
+		"system.backup_log_30_days": {
+			bkOp("ok1", "backup", "BACKUP_CREATED", "0", "", "2026-10-29 03:00:00.000000", "2026-10-29 03:10:00.000000", 600000, "10"),
+		},
+		"system.backups": {{"id": "old", "name": "S3('bucket/old')", "status": "BACKUP_FAILED", "error_code": "598", "error": "Code: 598. exists",
+			"start_time": "2026-10-29 06:00:00.000000", "end_time": "2026-10-29 06:00:01.000000"}},
+	})
+	if strings.Contains(out, "failure(s) in the 24 h") || !strings.Contains(out, "1 successful backup(s), 0 failed") {
+		t.Errorf("an old snapshot row was imported:\n%s", out)
+	}
+	out = runPrepassAZL(t, map[string][]map[string]any{
+		"system.version":            ver,
+		"system.backup_log_30_days": {bkOp("r1", "restore", "RESTORING", "0", "", "2026-10-29 06:00:00.000000", "", -1, "2000000000000")},
+	})
+	if strings.Contains(out, "killed") {
+		t.Errorf("killed without system.backups:\n%s", out)
+	}
+	// Another failure of merge() is not "no backup_log yet".
+	out = runPrepassWithLog(t, "system.backup_log_30_days.sql", "Code: 497. DB::Exception: Error while executing table function merge: not enough privileges. (ACCESS_DENIED)")
+	if strings.Contains(out, "no backup_log yet") {
+		t.Errorf("a 497 from merge() read as 'no backup_log yet':\n%s", out)
+	}
+
 	// No backup_log yet: merge() finds no table (code 36) — information,
 	// never a broken collector.
 	out = runPrepassWithLog(t, "system.backup_log_30_days.sql", "Code: 36. DB::Exception: Error while executing table function merge. Either there is no database, which matches regular expression `system`, or there are no tables in database `system`, which matches regular expression `^backup_log`. (BAD_ARGUMENTS)")

@@ -3,6 +3,9 @@ package alert
 import (
 	"strings"
 	"testing"
+	"time"
+
+	"clickhouse-diagnostic/internal/bundle"
 )
 
 // fixtureNow is 2026-10-29 12:00:00 (system.version collected_at).
@@ -211,5 +214,75 @@ func TestCheck_BackupStuckNoBorrowedHistory(t *testing.T) {
 		}}))
 	if len(rows) != 1 || rows[0]["state"] != "slow" || rows[0]["limit"] != "4h0m0s" {
 		t.Fatalf("h3 judged by h1's 2 TB: %v", rows)
+	}
+}
+
+// fixtureWith is fixture with collector statuses (skipped / failed and why).
+func fixtureWith(t *testing.T, files map[string][]row, status map[string]bundle.Status) *bundle.Bundle {
+	t.Helper()
+	b := fixture(t, files)
+	return bundle.Open(b.Dir(), status)
+}
+
+// Review round 2.
+func TestCheck_BackupEvidenceAndWindow(t *testing.T) {
+	op := func(id, st, start, end string) row {
+		return row{"hostname": "h1", "id": id, "operation": "backup", "final_status": st, "start_time": start, "end_time": end, "error_code": "499"}
+	}
+	// -to three days before collection: the 24 h and 48 h count back from it.
+	b := fixture(t, map[string][]row{"system.version": bkVersion(),
+		"system.backup_log_30_days": {
+			op("f", "BACKUP_FAILED", "2026-10-26 10:00:00.000000", "2026-10-26 11:00:00.000000"),
+			op("ok", "BACKUP_CREATED", "2026-10-26 02:00:00.000000", "2026-10-26 03:00:00.000000"),
+		},
+		"system.backups": {}}).WithWindowEnd(time.Date(2026, 10, 26, 12, 0, 0, 0, time.UTC))
+	if rows := runCheck(t, "backup_failed", "onprem", b); len(rows) != 1 {
+		t.Errorf("-to: a failure 1 h before the window's end is lost: %v", rows)
+	}
+	if rows := runCheck(t, "backup_stale", "onprem", b); len(rows) != 0 {
+		t.Errorf("-to: a success 9 h before the window's end is stale: %v", rows)
+	}
+
+	// system.backups holds everything since the server started: a finished
+	// operation the log does not have is added only when it ended in the
+	// minutes before the window's end (backup_log's flush gap) — older ones
+	// are outside the window, not unflushed.
+	b = fixture(t, map[string][]row{"system.version": bkVersion(),
+		"system.backup_log_30_days": {op("ok", "BACKUP_CREATED", "2026-10-29 02:00:00.000000", "2026-10-29 03:00:00.000000")},
+		"system.backups": {
+			{"id": "old", "status": "BACKUP_FAILED", "error_code": "598", "start_time": "2026-10-29 01:00:00.000000", "end_time": "2026-10-29 01:00:01.000000"},
+			{"id": "new", "status": "BACKUP_FAILED", "error_code": "598", "start_time": "2026-10-29 11:58:00.000000", "end_time": "2026-10-29 11:58:30.000000"},
+		}})
+	if rows := runCheck(t, "backup_failed", "onprem", b); len(rows) != 1 || rows[0]["start_time"] != "2026-10-29 11:58:00.000000" {
+		t.Errorf("snapshot rows outside the flush gap were added: %v", rows)
+	}
+
+	// No backup_log for another reason than "no backup recorded" (a cloud
+	// replica without it, a timeout): failed and stale cannot say clean.
+	partial := map[string]bundle.Status{"system.backup_log_30_days": {State: "skipped", Reason: "1 of 2 replicas have no system.backup_log"}}
+	b = fixtureWith(t, map[string][]row{"system.version": bkVersion(), "system.backups": {}}, partial)
+	for _, c := range []string{"go:backup_failed", "go:backup_stale"} {
+		check, _ := lookupCheck(c)
+		if _, err := check(b, "cloud"); !isNotCollected(err) {
+			t.Errorf("%s without the history: want not applicable, got %v", c, err)
+		}
+	}
+	// "no backup recorded": the snapshot is all there is, and it counts.
+	none := map[string]bundle.Status{"system.backup_log_30_days": {State: "skipped", Reason: "no backup recorded: system.backup_log is absent or empty on this server"}}
+	b = fixtureWith(t, map[string][]row{"system.version": bkVersion(), "system.backups": {
+		{"id": "x", "status": "BACKUP_FAILED", "error_code": "318", "start_time": "2026-10-29 09:00:00.000000", "end_time": "2026-10-29 09:00:01.000000"}}}, none)
+	if rows := runCheck(t, "backup_failed", "onprem", b); len(rows) != 1 {
+		t.Errorf("no backup_log by design: the snapshot's failure is lost: %v", rows)
+	}
+
+	// Without system.backups nothing can be called running or killed: a
+	// 2 TB restore 5 h in is within its limit, not killed.
+	b = fixtureWith(t, map[string][]row{"system.version": bkVersion(), "system.backup_log_30_days": {
+		{"hostname": "h1", "id": "r", "operation": "restore", "final_status": "RESTORING", "total_size": "2000000000000",
+			"start_time": "2026-10-29 07:00:00.000000", "end_time": ""}}},
+		map[string]bundle.Status{"system.backups": {State: "failed", Reason: "Code: 159. Timeout"}})
+	check, _ := lookupCheck("go:backup_stuck")
+	if rows, err := check(b, "onprem"); !isNotCollected(err) {
+		t.Errorf("stuck without system.backups: want not applicable, got %v %v", rows, err)
 	}
 }

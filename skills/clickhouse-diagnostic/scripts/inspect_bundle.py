@@ -876,6 +876,9 @@ def backup_checks(base: str, add) -> None:
     def short(h):
         return str(h or "").split(".", 1)[0]
 
+    ver = (read_jsonl(first("system.version_*.jsonl", base)) or [{}])[0]
+    collected = parse_dt(ver.get("collected_at"))
+    has_log = bool(first("system.backup_log_30_days_*.jsonl", base))
     ops = [dict(r) for r in ops]
     by_key = {(short(r.get("hostname")), r.get("id")): i for i, r in enumerate(ops)}
     by_id = {}
@@ -891,12 +894,16 @@ def backup_checks(base: str, add) -> None:
         if a and b:
             x["duration_ms"] = (b - a).total_seconds() * 1000
         if idx is None:
+            # Not in the log at all: unflushed only if it ended in the minutes
+            # before collection; older, it is outside the window
+            # (system.backups keeps everything since the server started).
+            ended = parse_dt(r.get("end_time"))
+            if has_log and not (collected and ended and 0 <= (collected - ended).total_seconds() <= 300):
+                continue
             ops.append(x)
         elif ops[idx].get("final_status") in _BK_START:
             x.pop("hostname", None)
             ops[idx].update(x)
-    ver = (read_jsonl(first("system.version_*.jsonl", base)) or [{}])[0]
-    collected = parse_dt(ver.get("collected_at"))
     src = "system.backup_log_30_days"
 
     def dur(r):
@@ -935,8 +942,9 @@ def backup_checks(base: str, add) -> None:
     def is_live(r):
         return (short(r.get("hostname")), r.get("id")) in live or r.get("id") in live_ids
 
-    killed = [r for r in ops if r.get("final_status") in _BK_START and not is_live(r)
-              and (has_now or (collected and parse_dt(r.get("start_time")) and (collected - parse_dt(r.get("start_time"))).total_seconds() > 4 * 3600))]
+    # Without system.backups nothing is called killed: age alone cannot tell
+    # a killed operation from a long one still within its limit.
+    killed = [r for r in ops if has_now and r.get("final_status") in _BK_START and not is_live(r)]
     if killed:
         add("warning", "backups", f"{len(killed)} backup/restore operation(s) killed — the log stops at their start and they are no longer running",
             "; ".join(f"{r.get('operation')} {r.get('name')} started {r.get('start_time')}" for r in killed[:5])
@@ -2302,7 +2310,8 @@ def analyse(base: str):
                     ", ".join(r["name"] for r in grants), "HC-0")
             # backup_log is created by the server's first backup; before it,
             # merge(system, '^backup_log') finds no table (code 36).
-            no_backup_log = [r for r in failed if r["name"].startswith("system.backup_log") and "table function merge" in r["error"]]
+            no_backup_log = [r for r in failed if r["name"].startswith("system.backup_log") and "Code: 36" in r["error"]
+                             and "table function merge" in r["error"] and "regular expression" in r["error"]]
             if no_backup_log:
                 add("info", "backups", "no backup_log yet — no BACKUP or RESTORE has run since the table was enabled (or backup_log is disabled in the server config)",
                     "execution_log.txt: " + no_backup_log[0]["name"] + " — merge() found no backup_log table; nothing to judge, not a broken collector", "HC-12")
