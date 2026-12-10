@@ -42,8 +42,7 @@ FROM
         toString(bl.status) AS status,
         bl.event_time_microseconds AS ts,
         leftUTF8(bl.error, 500) AS error,
-        if(position(bl.error, 'Code: ') > 0,
-       toUInt32OrZero(splitByNonAlpha(substring(bl.error, position(bl.error, 'Code: ') + 6))[1]), 0) AS error_code,
+        toUInt32OrZero(extract(bl.error, 'Code: ([0-9]+)')) AS error_code,
         bl.start_time AS started,
         bl.end_time AS ended,
         bl.num_files AS num_files,
@@ -54,7 +53,8 @@ FROM
         bl.files_read AS files_read,
         bl.bytes_read AS bytes_read
     FROM merge(system, '^backup_log') AS bl
-    WHERE bl.event_date >= toDate({from:30d}) AND bl.event_time_microseconds <= {to:now}
+    WHERE bl.event_date >= toDate({from:30d})
+      AND bl.event_time_microseconds >= {from:30d} AND bl.event_time_microseconds <= {to:now}
 )
 GROUP BY hostname, id
 ORDER BY start_time DESC
