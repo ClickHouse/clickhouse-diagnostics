@@ -113,7 +113,9 @@ func TestFromFiles_BackupBanner(t *testing.T) {
 			"system.backup_log_30_days": {State: "skipped", Reason: "no backup recorded: system.backup_log is absent or empty on this server"},
 			"system.backups":            {State: "skipped", Reason: "no backup recorded: system.backup_log exists and is empty on this server, so nothing has run since it was created"}}, false},
 		{"no backup_log yet", map[string]bundle.Status{
-			"system.backup_log_30_days": {State: "failed", Reason: "Code: 36. DB::Exception: Error while executing table function merge. (BAD_ARGUMENTS)"}}, false},
+			"system.backup_log_30_days": {State: "failed", Reason: "Code: 36. DB::Exception: Error while executing table function merge. Either there is no database, which matches regular expression `system`, or there are no tables in database `system`, which matches regular expression `^backup_log`. (BAD_ARGUMENTS)"}}, false},
+		{"another merge() failure", map[string]bundle.Status{
+			"system.backup_log_30_days": {State: "failed", Reason: "Code: 497. DB::Exception: Error while executing table function merge: not enough privileges. (ACCESS_DENIED)"}}, true},
 		{"history timed out", map[string]bundle.Status{
 			"system.backup_log_30_days": {State: "failed", Reason: "Code: 159. Timeout exceeded"}}, true},
 	} {

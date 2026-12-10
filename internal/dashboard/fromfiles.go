@@ -1507,15 +1507,18 @@ func sortBytes(r bundle.Row) uint64 {
 
 // backupRows reads a backup collector's file. Nothing to read is not a
 // skipped panel: the collector skipped it ("no backup recorded"), or —
-// before v0.12 — backup_log did not exist yet (code 36 from merge()). Any
-// other failure is named on the banner.
+// before v0.12 — backup_log did not exist yet (code 36: merge() found no
+// table matching its regular expression). Any other failure, merge()'s
+// included, is named on the banner.
 func (g *Generator) backupRows(collector string) []bundle.Row {
 	rs, err := g.bundle.Rows(collector)
 	var nc *bundle.NotCollected
 	if err == nil || !errors.As(err, &nc) {
 		return rs
 	}
-	quiet := strings.HasPrefix(nc.Reason, "no backup recorded") || strings.Contains(nc.Reason, "table function merge")
+	noTableYet := strings.Contains(nc.Reason, "Code: 36") && strings.Contains(nc.Reason, "table function merge") &&
+		strings.Contains(nc.Reason, "regular expression")
+	quiet := strings.HasPrefix(nc.Reason, "no backup recorded") || noTableYet
 	if !quiet && (nc.State == "skipped" || nc.State == "failed") {
 		g.skippedPanels = append(g.skippedPanels, fmt.Sprintf("backups (%s %s)", collector, nc.State))
 	}
