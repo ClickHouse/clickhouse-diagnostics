@@ -104,13 +104,16 @@ In `message:`, `{column_name}` is replaced with the value from each result row. 
 
 ### Bundled alert rules
 
-The repo ships with 18 alert rules in `alerts/` (plus version-gated overrides in `alerts/<version>/`, and two rules that exist only there — `distribution_queue_backlog`, 23.3+, and `keeper_xid_renewal_due`, 24.3+). They are intended as a starting point — adjust thresholds to match your workload.
+The repo ships with 18 alert rules in `alerts/` (plus version-gated overrides in `alerts/<version>/`, and five rules that exist only there — `distribution_queue_backlog`, 23.3+, `keeper_xid_renewal_due`, 24.3+, and `backup_failed`, `backup_stuck`, `backup_stale`, 23.12+). They are intended as a starting point — adjust thresholds to match your workload.
 
 | Rule | Severity | Fires when |
 |---|---|---|
 | `crash_log_entries` | critical | `system.crash_log` is non-empty (server crashed at least once) |
 | `replica_readonly` | critical | A replicated table is in read-only mode (lost Keeper session, disk full, network partition) |
 | `replication_queue_errors` | critical | Replication queue entries have a non-empty `last_exception` |
+| `backup_failed` | warning | *(23.12+)* A BACKUP or RESTORE ended BACKUP_FAILED / RESTORE_FAILED in the 24 h before collection; the message names the error code (159 at ~3600 s = `max_execution_time` applied, 499 throttling / Access Denied, 598, 608, 253 …) |
+| `backup_stuck` | warning | *(23.12+)* Running longer than its size allows — 1 TB or more: 10 h, below: 4 h (a running backup is judged by the largest successful backup its host made; with none and under 1 TB written: "slow") — or killed (the log stops at its start status and it is no longer running) |
+| `backup_stale` | warning | *(23.12+)* Backups ran in the window (30 days; 7 in essential) but none succeeded in the 48 h before collection |
 | `distribution_queue_backlog` | warning | *(23.3+, onprem/gov)* An async Distributed insert queue (one table, one remote shard) is **failing** — `last_exception` set, cleared by the next successful send — holds **broken** files (rows that never reached the shard), or was **stopped** with `SYSTEM STOP DISTRIBUTED SENDS` while files wait. `error_count` is not a trigger: the server never resets it, so a queue that recovered keeps its count. Files waiting alone are the flush buffer. The message carries the error code, which names the fix |
 | `disk_space_low` | critical | A disk that **holds user data** has less than 15% free space — **on any replica** in cloud mode, with the reporting host named in the message. A disk is counted when some user table's storage policy names it (`system.storage_policies` × `system.tables.storage_policy`); one that none does is not data capacity — on a managed service it is the local filesystem cache, sized to be filled, which otherwise fired this rule on a healthy service at 14.7% free. The filter is evidence, not a mode check, so a self-managed cluster collected in cloud mode still raises a critical for a hot local data disk. No user table with a policy = every disk judged |
 | `keeper_health` | critical | The two-signal Keeper health test per hour over 7 days: more than 1000 `ZooKeeperHardwareExceptions` **and** `ZooKeeperTransactions` below 50 % of the 7-day median — Keeper effectively unavailable (low traffic alone never fires: an idle hour is not an outage); catches outages that never reached `query_log` |

@@ -1,0 +1,65 @@
+# 23.12 rung only: its source (system.backup_log_30_days) is collected from
+# 23.12. No root rule — on older servers the rule is not applicable.
+name: backup_failed
+title: "Backup or restore failed"
+severity: warning
+description: |
+  A BACKUP or RESTORE ended in BACKUP_FAILED / RESTORE_FAILED in the 24 hours
+  before collection. The error code names the cause most of the time:
+    * 159 TIMEOUT_EXCEEDED after exactly 3600 s — a max_execution_time from
+      the user's profile was applied to the backup; run it with
+      max_execution_time = 0.
+    * 499 S3_ERROR — "Access Denied" (credentials, or a native copy between
+      different credentials: allow_s3_native_copy = 0), "Please reduce your
+      request rate" (throttling: lower backup_threads / restore_threads),
+      "key does not exist" (a source part was removed mid-backup).
+    * 241 memory, 999 Keeper session lost during a long backup.
+    * 598 the destination already holds a backup (or a .lock left behind),
+      608 the restore target is not empty or differs, 253 a restored
+      replicated table keeps the original Keeper path.
+  An ASYNC backup returns success to the client at once: the failure is only
+  in system.backups / system.backup_log.
+tags:
+  - backups
+  - reliability
+
+# Evaluated by the Go check over the files already collected (no second
+# query to the server). query: below is the same test in SQL, for the
+# customer to run live; the check mirrors it.
+check: go:backup_failed
+source:
+  - system.backup_log_30_days
+query: |
+  SELECT
+    bl.hostname AS hostname, bl.id AS id, bl.name AS name, toString(bl.status) AS status,
+    if(toString(bl.status) LIKE 'RESTORE%', 'restore', 'backup') AS operation,
+    toString(bl.start_time) AS start_time, toString(bl.end_time) AS end_time,
+    formatReadableTimeDelta(dateDiff('second', bl.start_time, bl.end_time)) AS duration,
+    toUInt32OrZero(extract(bl.error, 'Code: ([0-9]+)')) AS error_code,
+    substring(bl.error, 1, 300) AS error
+  FROM {sys.backup_log} AS bl
+  WHERE bl.status IN ('BACKUP_FAILED', 'RESTORE_FAILED')
+    AND bl.event_time_microseconds > now() - INTERVAL 1 DAY
+  ORDER BY bl.event_time_microseconds DESC
+  LIMIT 50
+
+investigate:
+  - title: "Every operation of the last 7 days, one row each"
+    query: |
+      SELECT hostname, id, any(name) AS name, argMax(status, event_time_microseconds) AS status,
+             min(start_time) AS started, max(end_time) AS ended,
+             substring(argMax(error, event_time_microseconds), 1, 300) AS error
+      FROM {sys.backup_log}
+      WHERE event_date >= today() - 7
+      GROUP BY hostname, id
+      ORDER BY started DESC
+      LIMIT 100
+  - title: "Was a max_execution_time applied to the backup?"
+    query: |
+      SELECT event_time, query_id, query_kind, exception_code, Settings['max_execution_time'] AS max_execution_time
+      FROM {sys.query_log}
+      WHERE query_kind IN ('Backup', 'Restore') AND event_date >= today() - 7 AND type != 'QueryStart'
+      ORDER BY event_time DESC
+      LIMIT 50
+
+message: "{operation} {name} on {hostname}: {status} after {duration} (ended {end_time}) — code {error_code}: {error}"

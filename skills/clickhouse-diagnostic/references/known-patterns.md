@@ -63,6 +63,8 @@ Language rule when you match a pattern: "the evidence is **consistent with** P-n
 | P-73 | Async insert acknowledged but lost after a TRUNCATE / DROP PARTITION on another replica (stale SMT dedup cache) | asynchronous_insert_log, part_log, events DuplicatedAsyncInserts, query_log |
 | P-74 | Filesystem cache larger than the data — entries for parts another replica removed | metrics FilesystemCacheSize/Elements, asynchronous_metrics TotalBytesOfMergeTreeTables, blob_storage_log |
 | P-75 | A replica wakes from idle and floods Keeper; every service on that Keeper lags | aggregated_zookeeper_log_by_minute, asynchronous_metric_log_replication_3_days, parts, logs |
+| P-76 | A backup or restore fails — the error code names the cause (159 at 3600 s, 499 throttling / Access Denied / vanished object, 598, 608, 253, 241, 999) | backup_log_30_days, backups, query_log Settings, errors |
+| P-77 | A backup or restore is stuck, slow or was killed | backups (running, ProfileEvents), backup_log_30_days, settings backup_threads |
 
 ---
 
@@ -496,6 +498,27 @@ Language rule when you match a pattern: "the evidence is **consistent with** P-n
 **Fix / mitigation:** reduce the part count of the largest tables (P-01); stagger restarts; escalate when it recurs.
 **Not to be confused with:** P-62 (insert-dedup removes, steady rather than at a start); P-57 (quorum loss).
 **Public references:** docs → `system.aggregated_zookeeper_log`.
+
+### P-76 A backup or restore fails — the error code names the cause
+**You see:** `system.backup_log_30_days` → `final_status` BACKUP_FAILED / RESTORE_FAILED with `error_code` (HC-12.1, alert `backup_failed`); the client saw success when the operation was ASYNC; `query_log` shows the BACKUP / RESTORE finishing in milliseconds with no exception.
+**Usually means, by code:**
+- **159 after ~3600 s** — a `max_execution_time` from the user's profile or the client (often an SQL console default) was applied to the backup.
+- **499 S3_ERROR** — read the text: "Please reduce your request rate" / SlowDown = throttling; "Access Denied" = credentials, or a native copy between buckets with different credentials; "key does not exist" = a source part was removed during the backup (often after a Keeper session loss); EntityTooLarge = a single archive object over the provider's limit.
+- **241** memory on top of the workload; **999** the Keeper session expired during a long backup.
+- **598** the destination already holds a backup (or a `.lock` was left by an earlier failure); **608** the restore target is not empty or has a different definition; **253** a restored replicated table keeps the original Keeper path; **605** a backup entry is missing (version-specific).
+- **663** INCONSISTENT_METADATA_FOR_BACKUP is retried internally — benign alone.
+**Verify:** the error text (`system.backups.error` / the log's `error`, not collected in gov); `query_log` `Settings['max_execution_time']` for the BACKUP query; `system.errors` 499 messages; Keeper exceptions at the failure time (`metric_log_coordination_3_days`).
+**Fix / mitigation:** 159 — run backups with `max_execution_time = 0` (setting on the query or the backup user's profile). Throttling — lower `backup_threads` / `restore_threads`, or `max_backup_bandwidth`. Access Denied on native copy — `allow_s3_native_copy = 0`. 598 — a new destination path, or remove the stale `.lock`. 608 — restore into an empty table or with `allow_non_empty_tables = 1` when that is intended. 253 — restore the replicated table with a different Keeper path (or into a new name with its own path). 241 / 999 — fewer backup threads, incremental backups, Keeper sized for the load.
+**Not to be confused with:** P-77 (stuck, slow or killed — no terminal failure).
+**Public references:** docs → "Backup and restore", settings `backup_threads`, `restore_threads`, `max_backup_bandwidth`, `allow_s3_native_copy`, `allow_non_empty_tables`.
+
+### P-77 A backup or restore is stuck, slow or was killed
+**You see:** `system.backups` → CREATING_BACKUP / RESTORING for longer than its size allows (≥ 1 TB: 10 h; below: 4 h; HC-12.2, alert `backup_stuck`) with `files_read` / `bytes_read` flat between two readings; or `system.backup_log_30_days` → an operation whose last status is still its start status and that is no longer running (killed); `backup_threads` / `restore_threads` changed to a low value; `ProfileEvents` of the operation dominated by one phase (`BackupEntriesCollectorMicroseconds` collecting tables, `BackupPreparingFileInfosMicroseconds` computing checksums — remote bytes read in `BackupReadRemoteBytesToCalculateChecksums` — or S3 writes without native copies).
+**Usually means:** a large backup at a throttled thread count; checksums computed by re-reading object storage because native copy is impossible (a different bucket or credentials); a Keeper-bound table collection on a server with very many tables; a restart, crash or pod drain that ended the operation (the in-memory list is lost, only the log keeps it).
+**Verify:** read `system.backups` twice a few minutes apart — progress moving means slow, flat means stuck; `system.stack_trace` of the operation's threads; uptime against the start time for a killed one.
+**Fix / mitigation:** raise `backup_threads` / `restore_threads` back to the default (16) or higher for large backups; incremental backups to cut the size; for checksum-bound backups to an external bucket, the settings that skip re-reading (`s3_disable_checksum`) only after checking what they give up; re-run a killed operation (a stale `.lock` may need removing first, P-76 598).
+**Not to be confused with:** P-76 (a terminal failure with a code).
+**Public references:** docs → "Backup and restore", `system.backups`, `system.backup_log`.
 
 ---
 
