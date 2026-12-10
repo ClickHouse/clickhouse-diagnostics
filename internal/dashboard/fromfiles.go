@@ -69,10 +69,10 @@ func (g *Generator) collectFromFiles() map[string]interface{} {
 		"active_parts":    0,
 		"total_size":      "N/A",
 	}
-	host, collectedAt := "", ""
+	host, collectedAt, tz := "", "", ""
 	if v, ok := g.filesRows("version", "system.version"); ok && len(v) > 0 {
 		p["version"] = v[0].Str("version")
-		host = v[0].Str("hostname")
+		host, tz = v[0].Str("hostname"), v[0].Str("timezone")
 		collectedAt = windowEnd(v[0].Str("collected_at"), v[0].Str("timezone"), g.bundle.WindowEnd())
 	}
 
@@ -196,16 +196,15 @@ func (g *Generator) collectFromFiles() map[string]interface{} {
 	p["distribution_queue"] = distributionQueuePanel(dq)
 
 	// ── Backups and restores (23.12+) ──
-	// backup_log is read without the banner: before a server's first backup
-	// its collector fails with code 36 (no backup_log table yet), which is
-	// "nothing to show", not a skipped panel.
-	bl, _ := g.bundle.Rows("system.backup_log_30_days")
-	bn, _ := g.filesRows("backups", "system.backups")
-	p["backups"] = backupsPanel(bl, bn)
+	bl := g.backupRows("system.backup_log_30_days")
+	bn := g.backupRows("system.backups")
+	lookback := 30 * 24 * time.Hour
 	p["backups_window"] = g.windowLabel("last 30 days")
 	if g.essential() && g.windowFrom.IsZero() && g.windowTo.IsZero() {
+		lookback = 10 * 24 * time.Hour
 		p["backups_window"] = "last 10 days (essential run)"
 	}
+	p["backups"] = backupsPanel(bl, bn, g.windowStart(collectedAt, tz, lookback))
 
 	p["windows"] = map[string]string{"7d": g.windowLabel("last 7 days"), "3d": g.windowLabel("last 3 days")}
 
@@ -1506,13 +1505,48 @@ func sortBytes(r bundle.Row) uint64 {
 	return 0
 }
 
+// backupRows reads a backup collector's file. Nothing to read is not a
+// skipped panel: the collector skipped it ("no backup recorded"), or —
+// before v0.12 — backup_log did not exist yet (code 36 from merge()). Any
+// other failure is named on the banner.
+func (g *Generator) backupRows(collector string) []bundle.Row {
+	rs, err := g.bundle.Rows(collector)
+	var nc *bundle.NotCollected
+	if err == nil || !errors.As(err, &nc) {
+		return rs
+	}
+	quiet := strings.HasPrefix(nc.Reason, "no backup recorded") || strings.Contains(nc.Reason, "table function merge")
+	if !quiet && (nc.State == "skipped" || nc.State == "failed") {
+		g.skippedPanels = append(g.skippedPanels, fmt.Sprintf("backups (%s %s)", collector, nc.State))
+	}
+	return nil
+}
+
+// windowStart is the first moment of the backup window in the server's
+// timezone, formatted like the bundle's stamps: -from when given, else the
+// collection time less lookback. "" when unknown.
+func (g *Generator) windowStart(collectedAt, tz string, lookback time.Duration) string {
+	loc, err := time.LoadLocation(tz)
+	if err != nil || tz == "" {
+		loc = time.UTC
+	}
+	if !g.windowFrom.IsZero() {
+		return g.windowFrom.In(loc).Format("2006-01-02 15:04:05")
+	}
+	end, err := time.ParseInLocation("2006-01-02 15:04:05", collectedAt, loc)
+	if err != nil {
+		return ""
+	}
+	return end.Add(-lookback).Format("2006-01-02 15:04:05")
+}
+
 // backupsPanel is the Backups section: one row per backup / restore from
 // system.backup_log_30_days, completed by system.backups — the running ones
 // (with their progress) and the terminal ones backup_log has not flushed
 // yet (it flushes every 7.5 s). An operation whose log stops at its start
 // status and that is no longer running was killed. days counts outcomes per
 // day (running ones have none yet); summary is the header line.
-func backupsPanel(log, now []bundle.Row) map[string]interface{} {
+func backupsPanel(log, now []bundle.Row, since string) map[string]interface{} {
 	start := func(s string) bool { return s == "CREATING_BACKUP" || s == "RESTORING" }
 	trim := func(s string) string {
 		if len(s) > 19 {
@@ -1520,15 +1554,35 @@ func backupsPanel(log, now []bundle.Row) map[string]interface{} {
 		}
 		return s
 	}
-	running := map[string]bundle.Row{}
-	inLog := map[string]bool{}
-	for _, r := range log {
-		inLog[r.Str("id")] = true
-	}
-	for _, r := range now {
-		if start(r.Str("status")) {
-			running[r.Str("id")] = r
+	// An operation is its host and id: an ON CLUSTER backup has one id on
+	// every replica. backup_log names the host by its FQDN, a cloud
+	// system.backups row by hostName(), an onprem one not at all (one node:
+	// matched by id).
+	short := func(h string) string {
+		if i := strings.IndexByte(h, '.'); i > 0 {
+			return h[:i]
 		}
+		return h
+	}
+	key := func(r bundle.Row) string { return short(r.Str("hostname")) + "|" + r.Str("id") }
+	inLog, inLogID := map[string]bool{}, map[string]bool{}
+	for _, r := range log {
+		inLog[key(r)], inLogID[r.Str("id")] = true, true
+	}
+	nowByKey, nowByID := map[string]bundle.Row{}, map[string]bundle.Row{}
+	for _, r := range now {
+		if r.Str("hostname") != "" {
+			nowByKey[key(r)] = r
+		} else {
+			nowByID[r.Str("id")] = r
+		}
+	}
+	matchNow := func(r bundle.Row) (bundle.Row, bool) {
+		if n, ok := nowByKey[key(r)]; ok {
+			return n, true
+		}
+		n, ok := nowByID[r.Str("id")]
+		return n, ok
 	}
 	op := func(r bundle.Row, status, operation string) map[string]interface{} {
 		o := map[string]interface{}{
@@ -1564,8 +1618,13 @@ func backupsPanel(log, now []bundle.Row) map[string]interface{} {
 	for _, r := range log {
 		status := r.Str("final_status")
 		if start(status) {
-			if live, ok := running[r.Str("id")]; ok {
-				ops = append(ops, op(live, live.Str("status"), r.Str("operation")))
+			// backup_log is flushed every 7.5 s: system.backups has the
+			// operation running, or already its end. Only with neither was
+			// it killed.
+			if n, ok := matchNow(r); ok {
+				o := op(n, n.Str("status"), r.Str("operation"))
+				o["hostname"] = r.Str("hostname")
+				ops = append(ops, o)
 				continue
 			}
 			status = "killed"
@@ -1573,9 +1632,13 @@ func backupsPanel(log, now []bundle.Row) map[string]interface{} {
 		ops = append(ops, op(r, status, r.Str("operation")))
 	}
 	for _, r := range now {
-		if !inLog[r.Str("id")] {
-			ops = append(ops, op(r, r.Str("status"), operationOf(r.Str("status"))))
+		logged := inLog[key(r)] || (r.Str("hostname") == "" && inLogID[r.Str("id")])
+		// system.backups holds everything since the server started: a
+		// finished operation older than the window is not shown.
+		if logged || (!start(r.Str("status")) && since != "" && r.Str("end_time") < since) {
+			continue
 		}
+		ops = append(ops, op(r, r.Str("status"), operationOf(r.Str("status"))))
 	}
 	sort.SliceStable(ops, func(i, j int) bool { return ops[i]["start_time"].(string) > ops[j]["start_time"].(string) })
 

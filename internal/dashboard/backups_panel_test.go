@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	"strings"
 	"testing"
 
 	"clickhouse-diagnostic/internal/bundle"
@@ -26,7 +27,7 @@ func TestBackupsPanel(t *testing.T) {
 		{"id": "c", "name": "S3('b/c')", "status": "BACKUP_CREATED", "start_time": "2026-10-29 03:00:00.000000",
 			"end_time": "2026-10-29 03:30:00.000000", "total_size": "1100000000000"},
 	}
-	p := backupsPanel(log, now)
+	p := backupsPanel(log, now, "")
 	ops := p["operations"].(rows)
 	var order []string
 	for _, r := range ops {
@@ -49,7 +50,85 @@ func TestBackupsPanel(t *testing.T) {
 	if len(days) != 4 || days[0]["day"] != "2026-10-27" {
 		t.Fatalf("days: %v", days)
 	}
-	if got := backupsPanel(nil, nil); len(got["operations"].(rows)) != 0 {
+	if got := backupsPanel(nil, nil, ""); len(got["operations"].(rows)) != 0 {
 		t.Fatalf("empty: %v", got)
+	}
+}
+
+// Review fixes:
+//   - backup_log can hold only an operation's start row (flushed every
+//     7.5 s) while system.backups has its end: the end is shown, not killed;
+//   - an operation is its host and id — an ON CLUSTER backup has one id on
+//     every replica — with hosts compared by short name;
+//   - system.backups lists everything since the server started: a finished
+//     operation older than the window is not shown.
+func TestBackupsPanel_StartRowsReplicasWindow(t *testing.T) {
+	start := func(host, id string) bundle.Row {
+		return bundle.Row{"hostname": host, "id": id, "name": "S3('b/" + id + "')", "operation": "backup", "final_status": "CREATING_BACKUP",
+			"start_time": "2026-10-29 11:00:00.000000", "end_time": ""}
+	}
+	log := []bundle.Row{start("h1.svc.local", "oc"), start("h2.svc.local", "oc"), start("h3.svc.local", "oc")}
+	now := []bundle.Row{
+		{"hostname": "h1", "id": "oc", "name": "S3('b/oc')", "status": "BACKUP_FAILED", "error_code": "499",
+			"start_time": "2026-10-29 11:00:00.000000", "end_time": "2026-10-29 11:30:00.000000"},
+		{"hostname": "h2", "id": "oc", "name": "S3('b/oc')", "status": "CREATING_BACKUP", "total_size": "10",
+			"start_time": "2026-10-29 11:00:00.000000", "end_time": ""},
+		// Since the restart, but before the window: not shown.
+		{"hostname": "h1", "id": "old", "name": "S3('b/old')", "status": "BACKUP_CREATED",
+			"start_time": "2026-09-01 03:00:00.000000", "end_time": "2026-09-01 03:30:00.000000"},
+		// Only here, inside the window: shown.
+		{"hostname": "h2", "id": "new", "name": "S3('b/new')", "status": "BACKUP_CREATED",
+			"start_time": "2026-10-29 11:50:00.000000", "end_time": "2026-10-29 11:55:00.000000"},
+	}
+	p := backupsPanel(log, now, "2026-09-29 12:00:00")
+	got := map[string]string{}
+	for _, o := range p["operations"].(rows) {
+		got[o["hostname"].(string)+"|"+o["id"].(string)] = o["status"].(string)
+	}
+	want := map[string]string{"h1.svc.local|oc": "BACKUP_FAILED", "h2.svc.local|oc": "CREATING_BACKUP", "h3.svc.local|oc": "killed", "h2|new": "BACKUP_CREATED"}
+	if len(got) != len(want) {
+		t.Fatalf("operations %v, want %v", got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s: %q, want %q (all: %v)", k, got[k], v, got)
+		}
+	}
+	s := p["summary"].(map[string]interface{})
+	if s["failed"] != 1 || s["running"] != 1 || s["killed"] != 1 {
+		t.Errorf("summary: %v", s)
+	}
+}
+
+// The panel banner: a backup collector that had nothing to read ("no
+// backup recorded"), or no backup_log yet (code 36 before v0.12), is not a
+// skipped panel; any other failure of the history is.
+func TestFromFiles_BackupBanner(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		status map[string]bundle.Status
+		banner bool
+	}{
+		{"nothing to read", map[string]bundle.Status{
+			"system.backup_log_30_days": {State: "skipped", Reason: "no backup recorded: system.backup_log is absent or empty on this server"},
+			"system.backups":            {State: "skipped", Reason: "no backup recorded: system.backup_log exists and is empty on this server, so nothing has run since it was created"}}, false},
+		{"no backup_log yet", map[string]bundle.Status{
+			"system.backup_log_30_days": {State: "failed", Reason: "Code: 36. DB::Exception: Error while executing table function merge. (BAD_ARGUMENTS)"}}, false},
+		{"history timed out", map[string]bundle.Status{
+			"system.backup_log_30_days": {State: "failed", Reason: "Code: 159. Timeout exceeded"}}, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			g := NewGenerator(nil, "onprem").WithBundle(bundle.Open(runDir(t, map[string][]frow{}), c.status))
+			g.collectFromFiles()
+			found := false
+			for _, s := range g.skippedPanels {
+				if strings.Contains(s, "backup") {
+					found = true
+				}
+			}
+			if found != c.banner {
+				t.Errorf("banner %v, want %v: %v", found, c.banner, g.skippedPanels)
+			}
+		})
 	}
 }
