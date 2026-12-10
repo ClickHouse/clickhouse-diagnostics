@@ -3,6 +3,7 @@ package query
 import (
 	"fmt"
 	"regexp"
+	"time"
 )
 
 // Tiers of a collector. Essential collectors are the cheap ones that decide
@@ -37,3 +38,22 @@ var reNeedsKeeper = regexp.MustCompile(`(?m)^\s*--\s*needs:\s*keeper\s*$`)
 // database_replicas, the Keeper-backed replicas columns), so a run on a
 // server with no Keeper session skips it instead of waiting for its timeout.
 func NeedsKeeper(sql string) bool { return reNeedsKeeper.MatchString(sql) }
+
+var reEssentialLookback = regexp.MustCompile(`(?m)^\s*--\s*essential-lookback:\s*(.*?)\s*$`)
+
+// ParseEssentialLookback reads the `-- essential-lookback: 7d` header: in an
+// essential collection, this file's default window is that duration
+// instead of the essential 1 day — longer or shorter. For collectors over tables that
+// stay tiny (backup_log) and whose question spans several days — a daily
+// schedule judged from one run says nothing. 0 when the header is absent;
+// a malformed value is an error.
+func ParseEssentialLookback(sql string) (time.Duration, error) {
+	m := reEssentialLookback.FindStringSubmatch(sql)
+	if m == nil {
+		return 0, nil
+	}
+	if d, ok := windowSpecDuration(m[1]); ok {
+		return d, nil
+	}
+	return 0, fmt.Errorf("essential-lookback %q: want a duration such as 7d or 12h", m[1])
+}

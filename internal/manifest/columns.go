@@ -113,7 +113,7 @@ var identifierSources = map[string]bool{
 	"local_path": true, "bucket": true, "uuid": true, "query_id": true, "initial_query_id": true,
 	"mutation_id": true, "entry": true, "projections": true, "parts_to_do_names": true,
 	"database_shard_name": true, "database_replica_name": true, "table_uuid": true,
-	"source_file": true, "logger": true, "component": true,
+	"source_file": true, "logger": true, "component": true, "base_backup_name": true,
 }
 
 // countingFuncs turn any input into a number, so the text does not reach
@@ -127,14 +127,16 @@ var countingFuncs = map[string]bool{
 	"match": true, "cityhash64": true, "siphash64": true, "tostartofinterval": true,
 	"tostartofminute": true, "tostartofhour": true, "todate": true, "todatetime": true,
 	"datediff": true, "quantile": true, "quantiles": true, "toint64": true, "touint64": true,
-	"tofloat64": true,
+	"tofloat64": true, "touint32orzero": true,
 }
 
 // freeTextOnlyIn narrows a free-text source column name to the tables where
-// it holds text: `error` is a message in blob_storage_log but an error code
-// (or its name) in part_log, error_log and zookeeper_log.
+// it holds text: `error` is a message in blob_storage_log, backups and
+// backup_log (read through merge(), which ExtractTables names by its
+// pattern) but an error code (or its name) in part_log, error_log and
+// zookeeper_log.
 var freeTextOnlyIn = map[string][]string{
-	"error": {"system.blob_storage_log"},
+	"error": {"system.blob_storage_log", "system.backups", "system.* matching '^backup_log'"},
 }
 
 var classRank = map[string]int{ClassMetadata: 0, ClassHashed: 1, ClassIdentifier: 2, ClassFreeText: 3}

@@ -52,6 +52,9 @@ type Executor struct {
 	// keeperDown: skip collectors that need a live Keeper session, with
 	// this reason.
 	keeperDown string
+	// bkState: what system.tables said about backup_log (backup_probe.go),
+	// looked at once, when the first backup collector is due.
+	bkState *backupLogState
 }
 
 // WithKeeperDown makes the executor skip `-- needs: keeper` collectors
@@ -180,6 +183,23 @@ func (e *Executor) ExecuteQueries(queries map[string]internal.QueryFile, outputD
 			skippedCount++
 			continue
 		}
+		if why := e.backupSkip(query.Name); why != "" {
+			e.skip(query, why)
+			skippedCount++
+			continue
+		}
+		// The backup look is a query of its own: it may have spent the
+		// budget, or timed out and switched the run to essential.
+		if e.watch.OverBudget() {
+			e.skip(query, fmt.Sprintf("time budget (%v) spent before it ran", e.watch.Budget()))
+			skippedCount++
+			continue
+		}
+		if tripped, why := e.watch.Tripped(); tripped && oq.tier != TierEssential {
+			e.skip(query, "essential collection: "+why)
+			skippedCount++
+			continue
+		}
 		started := time.Now()
 		e.observed = false
 		err := e.executeQuery(query, finalOutputDir, timestamp)
@@ -194,7 +214,7 @@ func (e *Executor) ExecuteQueries(queries map[string]internal.QueryFile, outputD
 		}
 	}
 	if skippedCount > 0 {
-		fmt.Printf("\n%d collector(s) skipped (essential collection or time budget) — listed in execution_log.txt\n", skippedCount)
+		fmt.Printf("\n%d collector(s) skipped (essential collection, time budget or nothing to read) — listed in execution_log.txt\n", skippedCount)
 	}
 
 	if e.client.IsDryRun() {
@@ -256,7 +276,21 @@ func (e *Executor) executeQuery(query internal.QueryFile, outputDir, timestamp s
 		}
 		return sqlText, nil
 	}
-	sqlText, err := build(e.lookback())
+	// An essential collection caps every default window; a collector that
+	// declares `-- essential-lookback: <d>` reads that much instead, longer
+	// or shorter than the cap.
+	lookback := e.lookback()
+	if lookback > 0 {
+		d, err := ParseEssentialLookback(string(queryContent))
+		if err != nil {
+			e.rec.Record(runlog.Entry{Stage: "collector", Name: query.Name, Source: query.DirName, Status: "failed", Rows: -1, Error: err.Error()})
+			return err
+		}
+		if d > 0 {
+			lookback = d
+		}
+	}
+	sqlText, err := build(lookback)
 	if err != nil {
 		e.rec.Record(runlog.Entry{Stage: "collector", Name: query.Name, Source: query.DirName, Status: "failed", Rows: -1, Error: err.Error()})
 		return err

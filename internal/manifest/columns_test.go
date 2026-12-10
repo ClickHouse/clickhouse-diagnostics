@@ -61,6 +61,18 @@ func TestProjection_NamesAndClasses(t *testing.T) {
 			want: map[string]string{"error": ClassMetadata, "exception": ClassFreeText},
 		},
 		{
+			name: "backups: the error is a message, the destination an identifier, the code a number",
+			sql: `SELECT b.name, b.base_backup_name, leftUTF8(b.error, 500) AS error,
+			      toUInt32OrZero(extract(b.error, 'Code: ([0-9]+)')) AS error_code FROM system.backups AS b`,
+			want: map[string]string{"name": ClassIdentifier, "base_backup_name": ClassIdentifier,
+				"error": ClassFreeText, "error_code": ClassMetadata},
+		},
+		{
+			name: "backup_log through merge(): the error is a message",
+			sql:  `SELECT leftUTF8(bl.error, 500) AS error FROM merge(system, '^backup_log') AS bl`,
+			want: map[string]string{"error": ClassFreeText},
+		},
+		{
 			name: "WITH, DISTINCT and string literals containing keywords",
 			sql: `WITH 5 AS n SELECT DISTINCT 'a, FROM b' AS lit, name FROM system.settings
 			      UNION ALL SELECT 'x', 'y' FROM system.one`,

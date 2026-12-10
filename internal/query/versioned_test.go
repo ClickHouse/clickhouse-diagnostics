@@ -218,6 +218,15 @@ func TestFindVersionedFiles_RealRepoDirs(t *testing.T) {
 		// inserts there are synchronous, so there is no async queue to read.
 		"queries.onprem/system.distribution_queue.sql": true,
 		"queries.gov/system.distribution_queue.sql":    true,
+		// system.backups (base_backup_name, ProfileEvents) and system.backup_log
+		// are collected from 23.12, the floor agreed for the backup collectors;
+		// older servers skip them.
+		"queries.onprem/system.backups.sql":            true,
+		"queries.gov/system.backups.sql":               true,
+		"queries.cloud/system.backups.sql":             true,
+		"queries.onprem/system.backup_log_30_days.sql": true,
+		"queries.gov/system.backup_log_30_days.sql":    true,
+		"queries.cloud/system.backup_log_30_days.sql":  true,
 		// system.database_replicas arrived in 25.9; it replaces
 		// system.clusters.is_active, which made the server ask every
 		// Replicated-database replica for its status.
