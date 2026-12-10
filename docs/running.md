@@ -271,7 +271,7 @@ A server in trouble is exactly when a diagnostic is needed, and exactly when a f
 
 An **essential** collection runs only the collectors marked `-- tier: essential` (version, metrics, processes, errors, replicas and replication queue, Distributed insert queues, backups and the backup log, merges, mutations, Keeper session, disks, the last day of `query_log` / `part_log` / `metric_log` / `error_log` / `text_log`), with:
 
-- every 3- and 7-day window reduced to **1 day** (an explicit `-from` / `-to` still wins) — except for a collector whose file declares `-- essential-lookback: <d>`: `system.backup_log_30_days` keeps **7 days**, because its table stays tiny and a daily backup schedule needs more than one run to judge;
+- every 3- and 7-day window reduced to **1 day** (an explicit `-from` / `-to` still wins) — except for a collector whose file declares `-- essential-lookback: <d>`: `system.backup_log_30_days` keeps **10 days** (30 only in a full collection), because its table stays tiny and a daily backup schedule needs more than one run to judge. In every collection the two backup collectors run only when `system.tables` shows backups to read (see [collectors](collectors.md));
 - a **30 s** per-query timeout (unless `-query-timeout` was given) and a **3 min** budget for the whole run (`-time-budget` to change it) — what has not run by then is skipped and listed;
 - `max_threads = 2`, `max_memory_usage = 1 GiB` and the lowest `priority`, each checked first and left out if the user's settings profile refuses it;
 - the dashboard panels that read every table left out; an alert rule whose source file was not collected is reported as *not applicable*, naming the skipped collector.

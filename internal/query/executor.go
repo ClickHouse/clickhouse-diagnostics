@@ -52,6 +52,9 @@ type Executor struct {
 	// keeperDown: skip collectors that need a live Keeper session, with
 	// this reason.
 	keeperDown string
+	// bkState: what system.tables said about backup_log (backup_probe.go),
+	// looked at once, when the first backup collector is due.
+	bkState *backupLogState
 }
 
 // WithKeeperDown makes the executor skip `-- needs: keeper` collectors
@@ -180,6 +183,11 @@ func (e *Executor) ExecuteQueries(queries map[string]internal.QueryFile, outputD
 			skippedCount++
 			continue
 		}
+		if why := e.backupSkip(query.Name); why != "" {
+			e.skip(query, why)
+			skippedCount++
+			continue
+		}
 		started := time.Now()
 		e.observed = false
 		err := e.executeQuery(query, finalOutputDir, timestamp)
@@ -194,7 +202,7 @@ func (e *Executor) ExecuteQueries(queries map[string]internal.QueryFile, outputD
 		}
 	}
 	if skippedCount > 0 {
-		fmt.Printf("\n%d collector(s) skipped (essential collection or time budget) — listed in execution_log.txt\n", skippedCount)
+		fmt.Printf("\n%d collector(s) skipped (essential collection, time budget or nothing to read) — listed in execution_log.txt\n", skippedCount)
 	}
 
 	if e.client.IsDryRun() {

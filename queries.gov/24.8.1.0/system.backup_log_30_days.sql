@@ -1,5 +1,5 @@
 -- tier: essential
--- essential-lookback: 7d
+-- essential-lookback: 10d
 -- One row per backup / restore operation over the window, from backup_log
 -- (persistent, unlike system.backups). Each operation logs a start row
 -- (CREATING_BACKUP / RESTORING, end_time = 1970-01-01, counters 0) and a
@@ -9,7 +9,7 @@
 -- crash, pod drain) or is running — system.backups says which.
 -- merge(system, '^backup_log'): servers rotate the table to backup_log_N on
 -- schema changes, and history lives there too. The table stays tiny (two
--- rows per operation), so an essential run keeps 7 days, not 1: a daily
+-- rows per operation), so an essential run keeps 10 days, not 1: a daily
 -- schedule needs more than one run to judge. No root file: backup_log arrived
 -- around 23.9 and this collector's floor is 23.12; query_id and event_time from 24.8.
 -- Gov: host, destination, base backup and query id hashed; the error text is
