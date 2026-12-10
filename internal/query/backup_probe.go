@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // The backup collectors run only when there is something to read. One look
@@ -51,7 +52,11 @@ func (e *Executor) backupLog() backupLogState {
 		return *e.bkState
 	}
 	st := backupLogState{}
+	// Timed and shown to the watchdog like a collector: a timeout switches
+	// an auto collection to essential.
+	started := time.Now()
 	out, err := e.client.ExecuteQuery(e.backupProbeSQL())
+	e.watch.Observe("backup look (system.tables)", time.Since(started), err)
 	if err != nil {
 		st.err = err
 	} else {
