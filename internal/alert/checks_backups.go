@@ -91,9 +91,9 @@ func checkBackupFailed(b *bundle.Bundle, mode string) ([]row, error) {
 // 4 h is reported as slow rather than stuck.
 func checkBackupStuck(b *bundle.Bundle, mode string) ([]row, error) {
 	running, errNow := b.Rows(backupsNow)
-	ops, errLog := b.Rows(backupLog)
-	if errNow != nil && errLog != nil {
-		return nil, errNow
+	ops, err := backupOperations(b)
+	if err != nil {
+		return nil, err
 	}
 	now, loc, err := collectedAt(b)
 	if err != nil {
@@ -103,7 +103,8 @@ func checkBackupStuck(b *bundle.Bundle, mode string) ([]row, error) {
 	// of a running one.
 	// Keyed by short host name: backup_log carries the FQDN, a cloud
 	// system.backups row hostName(). "" holds the largest over every host,
-	// for onprem / gov running rows, which carry no hostname (one node).
+	// for onprem / gov running rows only, which carry no hostname (one
+	// node): a cloud host never borrows another host's history.
 	history := map[string]uint64{}
 	for _, r := range ops {
 		if r.Str("final_status") != "BACKUP_CREATED" {
@@ -122,13 +123,17 @@ func checkBackupStuck(b *bundle.Bundle, mode string) ([]row, error) {
 		return serverHost(b)
 	}
 	var out []row
-	live := map[string]bool{}
+	live, liveID := map[string]bool{}, map[string]bool{}
 	for _, r := range running {
 		st := r.Str("status")
 		if !backupStartStatus(st) {
 			continue
 		}
-		live[r.Str("id")] = true
+		if h := r.Str("hostname"); h != "" {
+			live[opKey(h, r.Str("id"))] = true
+		} else {
+			liveID[r.Str("id")] = true
+		}
 		start, ok := parseTime(r.Str("start_time"), loc)
 		if !ok {
 			continue
@@ -137,9 +142,6 @@ func checkBackupStuck(b *bundle.Bundle, mode string) ([]row, error) {
 		size, known := r.Uint("total_size"), st == "RESTORING"
 		if st == "CREATING_BACKUP" {
 			hist, has := history[shortHost(r.Str("hostname"))]
-			if !has {
-				hist, has = history[""]
-			}
 			if has && hist > size {
 				size = hist
 			}
@@ -167,7 +169,7 @@ func checkBackupStuck(b *bundle.Bundle, mode string) ([]row, error) {
 	// the running list. Without system.backups a killed one is told from a
 	// running one only by age.
 	for _, r := range ops {
-		if !backupStartStatus(r.Str("final_status")) || live[r.Str("id")] {
+		if !backupStartStatus(r.Str("final_status")) || live[opKey(r.Str("hostname"), r.Str("id"))] || liveID[r.Str("id")] {
 			continue
 		}
 		if errNow != nil {
@@ -247,9 +249,16 @@ func checkBackupStale(b *bundle.Bundle, mode string) ([]row, error) {
 }
 
 // backupOperations is one row per operation in the log-shaped columns of
-// system.backup_log_30_days, plus the terminal operations system.backups
-// knows that the log does not have yet: backup_log is flushed every 7.5 s,
-// so one that ended just before collection is only in the in-memory list.
+// system.backup_log_30_days, completed by system.backups: backup_log is
+// flushed every 7.5 s, so an operation that ended just before collection
+// is only in the in-memory list — either entirely, or with just its start
+// row in the log. Its end wins over a start row (the operation failed or
+// finished; it was not killed) and is added when the log lacks it.
+//
+// An operation is its host and id: an ON CLUSTER backup has one id on
+// every replica. Hosts compare by short name (backup_log carries the FQDN,
+// a cloud system.backups row hostName()); an onprem / gov system.backups row
+// has no hostname (one node) and matches by id.
 // The error is the log's; both files missing is the log's NotCollected.
 func backupOperations(b *bundle.Bundle) ([]bundle.Row, error) {
 	ops, errLog := b.Rows(backupLog)
@@ -257,34 +266,60 @@ func backupOperations(b *bundle.Bundle) ([]bundle.Row, error) {
 	if errLog != nil && errNow != nil {
 		return nil, errLog
 	}
-	seen := map[string]bool{}
-	for _, r := range ops {
-		seen[r.Str("id")] = true
-	}
 	out := append([]bundle.Row{}, ops...)
+	byKey, byID := map[string]int{}, map[string][]int{}
+	for i, r := range ops {
+		byKey[opKey(r.Str("hostname"), r.Str("id"))] = i
+		byID[r.Str("id")] = append(byID[r.Str("id")], i)
+	}
 	for _, r := range now {
 		st := r.Str("status")
-		if seen[r.Str("id")] || backupStartStatus(st) {
+		if backupStartStatus(st) {
 			continue
 		}
+		idx := -1
+		if h := r.Str("hostname"); h != "" {
+			if i, ok := byKey[opKey(h, r.Str("id"))]; ok {
+				idx = i
+			}
+		} else if l := byID[r.Str("id")]; len(l) > 0 {
+			idx = l[0]
+		}
+		end := bundle.Row{}
+		for k, v := range r {
+			end[k] = v
+		}
 		op := "backup"
-		if len(st) >= 7 && st[:7] == "RESTORE" {
+		if strings.HasPrefix(st, "RESTORE") {
 			op = "restore"
 		}
-		row := bundle.Row{}
-		for k, v := range r {
-			row[k] = v
-		}
-		row["operation"], row["final_status"] = op, st
+		end["operation"], end["final_status"] = op, st
 		if start, ok := parseTime(r.Str("start_time"), time.UTC); ok {
-			if end, ok := parseTime(r.Str("end_time"), time.UTC); ok {
-				row["duration_ms"] = end.Sub(start).Milliseconds()
+			if e, ok := parseTime(r.Str("end_time"), time.UTC); ok {
+				end["duration_ms"] = e.Sub(start).Milliseconds()
 			}
 		}
-		out = append(out, row)
+		switch {
+		case idx < 0:
+			out = append(out, end)
+		case backupStartStatus(out[idx].Str("final_status")):
+			merged := bundle.Row{}
+			for k, v := range out[idx] {
+				merged[k] = v
+			}
+			for k, v := range end {
+				if k != "hostname" {
+					merged[k] = v
+				}
+			}
+			out[idx] = merged
+		}
 	}
 	return out, nil
 }
+
+// opKey names one operation on one host.
+func opKey(host, id string) string { return shortHost(host) + "|" + id }
 
 // backupDuration reads a duration in ms the way a person would: seconds
 // under a minute (a lab backup takes milliseconds), whole seconds above.

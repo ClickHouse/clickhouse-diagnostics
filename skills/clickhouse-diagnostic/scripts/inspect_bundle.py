@@ -867,17 +867,34 @@ def backup_checks(base: str, add) -> None:
     if not ops and not now_rows:
         return
     # backup_log is flushed every 7.5 s: an operation that ended just before
-    # collection is only in system.backups — its terminal row counts too.
-    in_log = {r.get("id") for r in ops}
+    # collection is only in system.backups — entirely, or with just its start
+    # row in the log. Its end wins over a start row (failed or done, not
+    # killed) and is added when the log lacks it. An operation is its host
+    # and id (an ON CLUSTER backup has one id on every replica), hosts by
+    # short name (backup_log: FQDN; cloud system.backups: hostName(); onprem
+    # system.backups: none, one node — matched by id).
+    def short(h):
+        return str(h or "").split(".", 1)[0]
+
+    ops = [dict(r) for r in ops]
+    by_key = {(short(r.get("hostname")), r.get("id")): i for i, r in enumerate(ops)}
+    by_id = {}
+    for i, r in enumerate(ops):
+        by_id.setdefault(r.get("id"), i)
     for r in now_rows:
         st = r.get("status")
-        if r.get("id") in in_log or st in _BK_START:
+        if st in _BK_START:
             continue
+        idx = by_key.get((short(r.get("hostname")), r.get("id"))) if r.get("hostname") else by_id.get(r.get("id"))
         x = dict(r, final_status=st, operation="restore" if str(st).startswith("RESTORE") else "backup")
         a, b = _dt_us(r.get("start_time")), _dt_us(r.get("end_time"))
         if a and b:
             x["duration_ms"] = (b - a).total_seconds() * 1000
-        ops = ops + [x]
+        if idx is None:
+            ops.append(x)
+        elif ops[idx].get("final_status") in _BK_START:
+            x.pop("hostname", None)
+            ops[idx].update(x)
     ver = (read_jsonl(first("system.version_*.jsonl", base)) or [{}])[0]
     collected = parse_dt(ver.get("collected_at"))
     src = "system.backup_log_30_days"
@@ -911,13 +928,48 @@ def backup_checks(base: str, add) -> None:
                 "; ".join(parts) + f" — {src} final_status, error_code (P-76)", "HC-12.1/P-76")
 
     # HC-12.2 — killed (the log stops at a start status, no longer running).
-    running_ids = {r.get("id") for r in now_rows if r.get("status") in _BK_START}
-    killed = [r for r in ops if r.get("final_status") in _BK_START and r.get("id") not in running_ids
+    running = [r for r in now_rows if r.get("status") in _BK_START]
+    live = {(short(r.get("hostname")), r.get("id")) for r in running if r.get("hostname")}
+    live_ids = {r.get("id") for r in running if not r.get("hostname")}
+
+    def is_live(r):
+        return (short(r.get("hostname")), r.get("id")) in live or r.get("id") in live_ids
+
+    killed = [r for r in ops if r.get("final_status") in _BK_START and not is_live(r)
               and (has_now or (collected and parse_dt(r.get("start_time")) and (collected - parse_dt(r.get("start_time"))).total_seconds() > 4 * 3600))]
     if killed:
         add("warning", "backups", f"{len(killed)} backup/restore operation(s) killed — the log stops at their start and they are no longer running",
             "; ".join(f"{r.get('operation')} {r.get('name')} started {r.get('start_time')}" for r in killed[:5])
             + f" — {src}; a restart, crash or pod drain ends them (system.backups is lost on restart) (P-77)", "HC-12.2/P-77")
+
+    # HC-12.2 — running past the size limit: 10 h for 1 TB or more, 4 h
+    # below. A RESTORE knows its size; a running BACKUP only what it has
+    # written, so it is judged by its host's largest success in the window
+    # (an onprem row has no host: any) — with none and under 1 TB, slow.
+    hist = {}
+    for r in ops:
+        if r.get("final_status") == "BACKUP_CREATED":
+            for k in (short(r.get("hostname")), ""):
+                hist[k] = max(hist.get(k, 0), num(r.get("total_size")) or 0)
+    late = []
+    for r in running:
+        start = parse_dt(r.get("start_time"))
+        if not (collected and start):
+            continue
+        size = num(r.get("total_size")) or 0
+        known = r.get("status") == "RESTORING"
+        if r.get("status") == "CREATING_BACKUP":
+            h = hist.get(short(r.get("hostname")))
+            if h is not None:
+                size, known = max(size, h), True
+            known = known or size >= 1e12
+        limit = 10 * 3600 if size >= 1e12 else 4 * 3600
+        elapsed = (collected - start).total_seconds()
+        if elapsed > limit:
+            late.append(f"{r.get('status')} {r.get('name')} {'stuck' if known else 'slow'} — running {human_s(elapsed)}, limit {limit // 3600} h for {human(size)}")
+    if late:
+        add("warning", "backups", f"{len(late)} backup/restore operation(s) running past their limit",
+            "; ".join(late[:5]) + " — system.backups status, start_time, total_size; slow = a backup with no successful one on its host in the window and under 1 TB written (P-77)", "HC-12.2/P-77")
 
     # HC-12.3 — no successful backup in 48 h while backups ran.
     backups = [r for r in ops if r.get("operation") == "backup"]

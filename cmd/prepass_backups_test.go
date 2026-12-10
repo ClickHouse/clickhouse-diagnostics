@@ -90,6 +90,32 @@ func TestInspectBundle_Backups(t *testing.T) {
 		t.Errorf("cloud backups: an impossible throughput is shown:\n%s", out)
 	}
 
+	// Review: the log holds only the start row (flushed every 7.5 s) and the
+	// failure is in system.backups: a failure, not a killed operation. And
+	// operations still running past their limit are stuck (a restore knows
+	// its size) or slow (a backup with no history, under 1 TB written).
+	out = runPrepassAZL(t, map[string][]map[string]any{
+		"system.version":            ver,
+		"system.backup_log_30_days": {bkOp("f1", "backup", "CREATING_BACKUP", "0", "", "2026-10-29 11:00:00.000000", "", -1, "0")},
+		"system.backups": {
+			{"id": "f1", "name": "S3('bucket/f1')", "status": "BACKUP_FAILED", "error_code": "499", "error": "Code: 499. Access Denied",
+				"start_time": "2026-10-29 11:00:00.000000", "end_time": "2026-10-29 11:30:00.000000"},
+			{"id": "run", "name": "S3('bucket/run')", "status": "CREATING_BACKUP", "total_size": "100000000000",
+				"start_time": "2026-10-29 06:00:00.000000", "end_time": ""},
+			{"id": "rst", "name": "S3('bucket/rst')", "status": "RESTORING", "total_size": "500000000000", "num_files": "10", "files_read": "4", "bytes_read": "200000000000",
+				"start_time": "2026-10-29 07:00:00.000000", "end_time": ""},
+		},
+	})
+	for _, want := range []string{"1 backup/restore failure(s)", "499 after 30m0s", "2 backup/restore operation(s) running past their limit",
+		"S3('bucket/run') slow", "S3('bucket/rst') stuck"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("start row + end / running: pre-pass lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "killed") {
+		t.Errorf("a failed backup is reported as killed:\n%s", out)
+	}
+
 	// No backup_log yet: merge() finds no table (code 36) — information,
 	// never a broken collector.
 	out = runPrepassWithLog(t, "system.backup_log_30_days.sql", "Code: 36. DB::Exception: Error while executing table function merge. Either there is no database, which matches regular expression `system`, or there are no tables in database `system`, which matches regular expression `^backup_log`. (BAD_ARGUMENTS)")

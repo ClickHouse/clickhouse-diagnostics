@@ -25,7 +25,10 @@ source:
 query: |
   SELECT
     hostName() AS hostname, b.id AS id, b.name AS name, toString(b.status) AS status,
-    'stuck' AS state,
+    -- No size history here (that needs the collected log): a RESTORE knows
+    -- its full size, a BACKUP of 1 TB or more is past even the large limit;
+    -- a smaller running BACKUP may simply be large and early — slow.
+    if(b.status = 'RESTORING' OR b.total_size >= 1000000000000, 'stuck', 'slow') AS state,
     toString(b.start_time) AS start_time,
     formatReadableTimeDelta(dateDiff('second', b.start_time, now())) AS elapsed,
     if(b.total_size >= 1000000000000, '10h', '4h') AS limit,

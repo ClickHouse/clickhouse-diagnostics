@@ -17,14 +17,19 @@ source:
   - system.backup_log_30_days
 query: |
   SELECT
-    toString(maxIf(bl.end_time, bl.status = 'BACKUP_CREATED')) AS last_success,
+    if(countIf(bl.status = 'BACKUP_CREATED') = 0, 'none in the window',
+       toString(maxIf(bl.end_time, bl.status = 'BACKUP_CREATED'))) AS last_success,
     argMaxIf(bl.name, bl.end_time, bl.status = 'BACKUP_CREATED') AS last_success_name,
-    formatReadableTimeDelta(dateDiff('second', maxIf(bl.end_time, bl.status = 'BACKUP_CREATED'), now())) AS age,
+    if(countIf(bl.status = 'BACKUP_CREATED') = 0, '-',
+       formatReadableTimeDelta(dateDiff('second', maxIf(bl.end_time, bl.status = 'BACKUP_CREATED'), now()))) AS age,
     uniqExactIf(bl.id, bl.status IN ('CREATING_BACKUP', 'BACKUP_CREATED', 'BACKUP_FAILED')) AS backups_in_window,
-    countIf(bl.status = 'BACKUP_FAILED') AS failed_since
+    -- Failures after the last success; every failure when there is none
+    -- (maxIf is then 1970-01-01).
+    countIf(bl.status = 'BACKUP_FAILED' AND bl.end_time > (
+      SELECT maxIf(l.end_time, l.status = 'BACKUP_CREATED') FROM {sys.backup_log} AS l WHERE l.event_date >= today() - 30
+    )) AS failed_since
   FROM {sys.backup_log} AS bl
   WHERE bl.event_date >= today() - 30
   HAVING backups_in_window > 0
      AND maxIf(bl.end_time, bl.status = 'BACKUP_CREATED') < now() - INTERVAL 48 HOUR
-
 message: "last successful backup: {last_success} ({last_success_name}, {age} ago); {failed_since} failed since; {backups_in_window} backups in the window"

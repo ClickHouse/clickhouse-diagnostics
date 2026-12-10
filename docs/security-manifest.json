@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "tool": "clickhouse-diagnostic",
-  "inputs_sha256": "7a36e62ef8c67a62849fbeb7ff0016fcbde71f15525bd661193432c2a3d6062a",
+  "inputs_sha256": "b39c1facf8d3b43b66377ba29a91625d8d8a3fbad74165048881556bccc1080a",
   "scope": [
     "Every statement sent to ClickHouse is a read-only SELECT (or EXPLAIN ESTIMATE in -dry-run), validated before sending (no ';', no DML/DDL keyword) and sent with readonly=1.",
     "Only tables of the system database are queried; no customer table is ever selected.",
@@ -18192,7 +18192,7 @@
       "severity": "warning",
       "file": "alerts/23.12.1.0/backup_stale.yaml",
       "applies_from": "23.12.1.0",
-      "sha256": "9dccee1ef74087c3d29e88d878c80a595ebec17fbbb6a38672e90c93d68b9f7d",
+      "sha256": "44b13e222aee904882e718f230aab82a173f784272b414c36d8d3de6d00ec5e1",
       "modes": [
         "cloud",
         "onprem",
@@ -18206,7 +18206,7 @@
       "tables": [
         "system.backup_log"
       ],
-      "query": "SELECT\n  toString(maxIf(bl.end_time, bl.status = 'BACKUP_CREATED')) AS last_success,\n  argMaxIf(bl.name, bl.end_time, bl.status = 'BACKUP_CREATED') AS last_success_name,\n  formatReadableTimeDelta(dateDiff('second', maxIf(bl.end_time, bl.status = 'BACKUP_CREATED'), now())) AS age,\n  uniqExactIf(bl.id, bl.status IN ('CREATING_BACKUP', 'BACKUP_CREATED', 'BACKUP_FAILED')) AS backups_in_window,\n  countIf(bl.status = 'BACKUP_FAILED') AS failed_since\nFROM {sys.backup_log} AS bl\nWHERE bl.event_date >= today() - 30\nHAVING backups_in_window > 0\n   AND maxIf(bl.end_time, bl.status = 'BACKUP_CREATED') < now() - INTERVAL 48 HOUR"
+      "query": "SELECT\n  if(countIf(bl.status = 'BACKUP_CREATED') = 0, 'none in the window',\n     toString(maxIf(bl.end_time, bl.status = 'BACKUP_CREATED'))) AS last_success,\n  argMaxIf(bl.name, bl.end_time, bl.status = 'BACKUP_CREATED') AS last_success_name,\n  if(countIf(bl.status = 'BACKUP_CREATED') = 0, '-',\n     formatReadableTimeDelta(dateDiff('second', maxIf(bl.end_time, bl.status = 'BACKUP_CREATED'), now()))) AS age,\n  uniqExactIf(bl.id, bl.status IN ('CREATING_BACKUP', 'BACKUP_CREATED', 'BACKUP_FAILED')) AS backups_in_window,\n  -- Failures after the last success; every failure when there is none\n  -- (maxIf is then 1970-01-01).\n  countIf(bl.status = 'BACKUP_FAILED' AND bl.end_time > (\n    SELECT maxIf(l.end_time, l.status = 'BACKUP_CREATED') FROM {sys.backup_log} AS l WHERE l.event_date >= today() - 30\n  )) AS failed_since\nFROM {sys.backup_log} AS bl\nWHERE bl.event_date >= today() - 30\nHAVING backups_in_window > 0\n   AND maxIf(bl.end_time, bl.status = 'BACKUP_CREATED') < now() - INTERVAL 48 HOUR"
     },
     {
       "name": "backup_stuck",
@@ -18214,7 +18214,7 @@
       "severity": "warning",
       "file": "alerts/23.12.1.0/backup_stuck.yaml",
       "applies_from": "23.12.1.0",
-      "sha256": "5b5994b92dd8e72733a17c797cdf7585d6c7718f512e9fa6a974cc51bca3a375",
+      "sha256": "78295dd4edc80316f1c98cb1f3b18aa40b8153f7c09ecc91c03890cbf17be591",
       "modes": [
         "cloud",
         "onprem",
@@ -18232,7 +18232,7 @@
       "investigate_tables": [
         "system.backups"
       ],
-      "query": "SELECT\n  hostName() AS hostname, b.id AS id, b.name AS name, toString(b.status) AS status,\n  'stuck' AS state,\n  toString(b.start_time) AS start_time,\n  formatReadableTimeDelta(dateDiff('second', b.start_time, now())) AS elapsed,\n  if(b.total_size >= 1000000000000, '10h', '4h') AS limit,\n  formatReadableSize(b.total_size) AS expected_size,\n  concat(formatReadableSize(b.bytes_read), ' / ', formatReadableSize(b.total_size)) AS progress\nFROM {sys.backups} AS b\nWHERE b.status IN ('CREATING_BACKUP', 'RESTORING')\n  AND b.start_time < now() - toIntervalHour(if(b.total_size >= 1000000000000, 10, 4))\nORDER BY b.start_time\nLIMIT 50"
+      "query": "SELECT\n  hostName() AS hostname, b.id AS id, b.name AS name, toString(b.status) AS status,\n  -- No size history here (that needs the collected log): a RESTORE knows\n  -- its full size, a BACKUP of 1 TB or more is past even the large limit;\n  -- a smaller running BACKUP may simply be large and early — slow.\n  if(b.status = 'RESTORING' OR b.total_size >= 1000000000000, 'stuck', 'slow') AS state,\n  toString(b.start_time) AS start_time,\n  formatReadableTimeDelta(dateDiff('second', b.start_time, now())) AS elapsed,\n  if(b.total_size >= 1000000000000, '10h', '4h') AS limit,\n  formatReadableSize(b.total_size) AS expected_size,\n  concat(formatReadableSize(b.bytes_read), ' / ', formatReadableSize(b.total_size)) AS progress\nFROM {sys.backups} AS b\nWHERE b.status IN ('CREATING_BACKUP', 'RESTORING')\n  AND b.start_time < now() - toIntervalHour(if(b.total_size >= 1000000000000, 10, 4))\nORDER BY b.start_time\nLIMIT 50"
     },
     {
       "name": "distribution_queue_backlog",

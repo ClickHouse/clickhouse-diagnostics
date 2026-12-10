@@ -146,3 +146,70 @@ func TestCheck_BackupOpsIncludeUnflushed(t *testing.T) {
 		t.Fatalf("a success 30 s before collection, only in system.backups, is stale: %v", rows)
 	}
 }
+
+// Review: backup_log is flushed every 7.5 s, so it can hold an operation's
+// start row while system.backups already has its end. The end wins: the
+// operation is failed or done, never killed. Operations are told apart by
+// host and id — an ON CLUSTER backup has one id on every replica — with the
+// host compared by its short name (backup_log: FQDN, system.backups:
+// hostName(); an onprem system.backups row has none, one node).
+func TestCheck_BackupTerminalBeatsStartRow(t *testing.T) {
+	start := func(host, id string) row {
+		return row{"hostname": host, "id": id, "operation": "backup", "final_status": "CREATING_BACKUP",
+			"start_time": "2026-10-29 11:00:00.000000", "end_time": ""}
+	}
+	// Onprem: start row in the log, the failure only in system.backups.
+	b := fixture(t, map[string][]row{"system.version": bkVersion(),
+		"system.backup_log_30_days": {start("h1", "f")},
+		"system.backups": {{"id": "f", "name": "S3('b/f')", "status": "BACKUP_FAILED", "error_code": "499", "error": "Code: 499. Access Denied",
+			"start_time": "2026-10-29 11:00:00.000000", "end_time": "2026-10-29 11:30:00.000000"}},
+	})
+	if rows := runCheck(t, "backup_failed", "onprem", b); len(rows) != 1 || rows[0]["error_code"] != int64(499) || rows[0]["duration"] != "30m0s" {
+		t.Fatalf("a failure behind a start row is lost: %v", rows)
+	}
+	if rows := runCheck(t, "backup_stuck", "onprem", b); len(rows) != 0 {
+		t.Fatalf("a failed backup is reported as killed: %v", rows)
+	}
+
+	// Cloud, ON CLUSTER: one id on two replicas. h1 finished (only in
+	// system.backups), h2 is still running; neither is killed, and h1's end
+	// does not stand in for h2.
+	b = fixture(t, map[string][]row{"system.version": bkVersion(),
+		"system.backup_log_30_days": {start("h1.svc.local", "oc"), start("h2.svc.local", "oc")},
+		"system.backups": {
+			{"hostname": "h1", "id": "oc", "name": "S3('b/oc')", "status": "BACKUP_CREATED", "total_size": "10",
+				"start_time": "2026-10-29 11:00:00.000000", "end_time": "2026-10-29 11:05:00.000000"},
+			{"hostname": "h2", "id": "oc", "name": "S3('b/oc')", "status": "CREATING_BACKUP", "total_size": "10",
+				"start_time": "2026-10-29 11:00:00.000000", "end_time": ""},
+		},
+	})
+	if rows := runCheck(t, "backup_stuck", "cloud", b); len(rows) != 0 {
+		t.Fatalf("ON CLUSTER backup: %v", rows)
+	}
+	// h3 never finished and is not running: killed, on h3 only.
+	b = fixture(t, map[string][]row{"system.version": bkVersion(),
+		"system.backup_log_30_days": {start("h1.svc.local", "oc"), start("h3.svc.local", "oc")},
+		"system.backups": {{"hostname": "h1", "id": "oc", "name": "S3('b/oc')", "status": "CREATING_BACKUP",
+			"start_time": "2026-10-29 11:00:00.000000", "end_time": ""}},
+	})
+	if rows := runCheck(t, "backup_stuck", "cloud", b); len(rows) != 1 || rows[0]["state"] != "killed" || rows[0]["hostname"] != "h3.svc.local" {
+		t.Fatalf("killed on h3: %v", rows)
+	}
+}
+
+// Review: a host with no successful backup in the window does not borrow
+// another host's: the "" (any host) history is for onprem rows, which carry
+// no hostname.
+func TestCheck_BackupStuckNoBorrowedHistory(t *testing.T) {
+	rows := runCheck(t, "backup_stuck", "cloud", fixture(t, map[string][]row{"system.version": bkVersion(),
+		"system.backup_log_30_days": {
+			{"hostname": "h1.svc.local", "id": "a", "operation": "backup", "final_status": "BACKUP_CREATED", "total_size": "2000000000000",
+				"start_time": "2026-10-28 00:00:00.000000", "end_time": "2026-10-28 06:00:00.000000"},
+		},
+		"system.backups": {
+			{"hostname": "h3", "id": "c", "name": "S3('b/c')", "status": "CREATING_BACKUP", "start_time": "2026-10-29 07:00:00.000000", "total_size": "100000000000"},
+		}}))
+	if len(rows) != 1 || rows[0]["state"] != "slow" || rows[0]["limit"] != "4h0m0s" {
+		t.Fatalf("h3 judged by h1's 2 TB: %v", rows)
+	}
+}
