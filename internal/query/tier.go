@@ -42,8 +42,8 @@ func NeedsKeeper(sql string) bool { return reNeedsKeeper.MatchString(sql) }
 var reEssentialLookback = regexp.MustCompile(`(?m)^\s*--\s*essential-lookback:\s*(.*?)\s*$`)
 
 // ParseEssentialLookback reads the `-- essential-lookback: 7d` header: in an
-// essential collection, this file's default window is capped to that
-// duration instead of the essential 1 day. For collectors over tables that
+// essential collection, this file's default window is that duration
+// instead of the essential 1 day — longer or shorter. For collectors over tables that
 // stay tiny (backup_log) and whose question spans several days — a daily
 // schedule judged from one run says nothing. 0 when the header is absent;
 // a malformed value is an error.

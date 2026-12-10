@@ -44,7 +44,7 @@ func TestExecutor_EssentialLookbackHeader(t *testing.T) {
 		b, _ := io.ReadAll(r.Body)
 		q := string(b)
 		mu.Lock()
-		for _, n := range []string{"with_header", "without_header"} {
+		for _, n := range []string{"with_header", "without_header", "short_header"} {
 			if strings.Contains(q, n) {
 				seen[n] = q
 			}
@@ -58,6 +58,7 @@ func TestExecutor_EssentialLookbackHeader(t *testing.T) {
 	files := map[string]string{
 		"with_header.sql":    "-- tier: essential\n-- essential-lookback: 7d\nSELECT 1 AS with_header FROM system.one WHERE now() > {from:30d}",
 		"without_header.sql": "-- tier: essential\nSELECT 1 AS without_header FROM system.one WHERE now() > {from:30d}",
+		"short_header.sql":   "-- tier: essential\n-- essential-lookback: 12h\nSELECT 1 AS short_header FROM system.one WHERE now() > {from:30d}",
 	}
 	qs := map[string]internal.QueryFile{}
 	for n, body := range files {
@@ -78,6 +79,10 @@ func TestExecutor_EssentialLookbackHeader(t *testing.T) {
 	run(true)
 	if !strings.Contains(seen["with_header"], "INTERVAL 168 HOUR") || !strings.Contains(seen["without_header"], "INTERVAL 24 HOUR") {
 		t.Errorf("essential: with header %q, without %q", seen["with_header"], seen["without_header"])
+	}
+	// A declared window shorter than the 1-day cap is kept too (review).
+	if !strings.Contains(seen["short_header"], "INTERVAL 12 HOUR") {
+		t.Errorf("essential: a 12h header gave %q", seen["short_header"])
 	}
 	run(false)
 	if !strings.Contains(seen["with_header"], "INTERVAL 30 DAY") {
