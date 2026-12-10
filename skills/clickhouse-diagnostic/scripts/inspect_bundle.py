@@ -826,6 +826,125 @@ def cloud_patterns_checks(base: str, add) -> None:
             break
 
 
+_BK_START = ("CREATING_BACKUP", "RESTORING")
+
+
+def _dt_us(v):
+    """A DateTime64(6) string with its microseconds (parse_dt keeps whole
+    seconds only, and lab backups take milliseconds)."""
+    try:
+        return datetime.fromisoformat(str(v))
+    except (TypeError, ValueError):
+        return parse_dt(v)
+
+
+def _backup_cause(code, text, duration_s):
+    """The cause an error code points at, in a few words (P-76)."""
+    t = (text or "").lower()
+    if code == 159:
+        if duration_s and abs(duration_s - 3600) <= 60:
+            return "a max_execution_time was applied to the backup — run it with max_execution_time = 0"
+        return "timeout"
+    if code == 499:
+        if "reduce your request rate" in t or "slowdown" in t or "slow down" in t:
+            return "throttling — lower backup_threads / restore_threads"
+        if "access denied" in t or "accessdenied" in t or "403" in t:
+            return "Access Denied — credentials, or a native copy between different credentials (allow_s3_native_copy = 0)"
+        if "does not exist" in t or "nosuchkey" in t:
+            return "a source object vanished mid-operation (a part removed during the backup)"
+        return "S3 error" + ("" if t else " (text not collected)")
+    return {241: "memory limit", 999: "Keeper session lost during the operation", 598: "the destination already holds a backup (or a .lock was left)",
+            608: "the restore target is not empty or differs", 253: "a restored replicated table keeps the original Keeper path",
+            605: "backup entry not found", 663: "benign (inconsistent metadata, retried)", 318: "backups.allowed_path / allowed_disk not configured"}.get(code, "")
+
+
+def backup_checks(base: str, add) -> None:
+    """HC-12 (P-76, P-77): backups and restores from backup_log (one row per
+    operation) and system.backups (in memory, the running ones)."""
+    ops = read_jsonl(first("system.backup_log_30_days_*.jsonl", base))
+    now_rows = read_jsonl(first("system.backups_*.jsonl", base))
+    has_now = bool(first("system.backups_*.jsonl", base))
+    if not ops and not now_rows:
+        return
+    # backup_log is flushed every 7.5 s: an operation that ended just before
+    # collection is only in system.backups — its terminal row counts too.
+    in_log = {r.get("id") for r in ops}
+    for r in now_rows:
+        st = r.get("status")
+        if r.get("id") in in_log or st in _BK_START:
+            continue
+        x = dict(r, final_status=st, operation="restore" if str(st).startswith("RESTORE") else "backup")
+        a, b = _dt_us(r.get("start_time")), _dt_us(r.get("end_time"))
+        if a and b:
+            x["duration_ms"] = (b - a).total_seconds() * 1000
+        ops = ops + [x]
+    ver = (read_jsonl(first("system.version_*.jsonl", base)) or [{}])[0]
+    collected = parse_dt(ver.get("collected_at"))
+    src = "system.backup_log_30_days"
+
+    def dur(r):
+        d = num(r.get("duration_ms"))
+        return d / 1000 if d is not None else None
+
+    def human_s(s):
+        if s < 1:
+            return f"{s * 1000:.0f}ms"
+        if s < 60:
+            return f"{s:.1f}s" if s < 10 else f"{s:.0f}s"
+        s = int(round(s))
+        h, rem = divmod(s, 3600)
+        m, sec = divmod(rem, 60)
+        return (f"{h}h{m}m{sec}s" if h else f"{m}m{sec}s")
+
+    # HC-12.1 — failures in the 24 h before collection, named by cause.
+    if collected:
+        failed = [r for r in ops if r.get("final_status") in ("BACKUP_FAILED", "RESTORE_FAILED") and parse_dt(r.get("end_time"))
+                  and 0 <= (collected - parse_dt(r.get("end_time"))).total_seconds() <= 86400]
+        if failed:
+            parts = []
+            for r in failed[:6]:
+                code = int(num(r.get("error_code")) or 0)
+                d = dur(r)
+                cause = _backup_cause(code, r.get("error"), d)
+                parts.append(f"{r.get('operation')} {r.get('name')}: {code} after {human_s(d) if d is not None else '?'}" + (f" — {cause}" if cause else ""))
+            add("warning", "backups", f"{len(failed)} backup/restore failure(s) in the 24 h before collection",
+                "; ".join(parts) + f" — {src} final_status, error_code (P-76)", "HC-12.1/P-76")
+
+    # HC-12.2 — killed (the log stops at a start status, no longer running).
+    running_ids = {r.get("id") for r in now_rows if r.get("status") in _BK_START}
+    killed = [r for r in ops if r.get("final_status") in _BK_START and r.get("id") not in running_ids
+              and (has_now or (collected and parse_dt(r.get("start_time")) and (collected - parse_dt(r.get("start_time"))).total_seconds() > 4 * 3600))]
+    if killed:
+        add("warning", "backups", f"{len(killed)} backup/restore operation(s) killed — the log stops at their start and they are no longer running",
+            "; ".join(f"{r.get('operation')} {r.get('name')} started {r.get('start_time')}" for r in killed[:5])
+            + f" — {src}; a restart, crash or pod drain ends them (system.backups is lost on restart) (P-77)", "HC-12.2/P-77")
+
+    # HC-12.3 — no successful backup in 48 h while backups ran.
+    backups = [r for r in ops if r.get("operation") == "backup"]
+    ok = [r for r in backups if r.get("final_status") == "BACKUP_CREATED" and parse_dt(r.get("end_time"))]
+    last = max((parse_dt(r.get("end_time")) for r in ok), default=None)
+    if backups and collected and (last is None or (collected - last).total_seconds() > 48 * 3600):
+        since = f"since {last:%Y-%m-%d %H:%M:%S}" if last else "in the window"
+        nfail = sum(1 for r in backups if r.get("final_status") == "BACKUP_FAILED" and (last is None or (parse_dt(r.get("end_time")) or last) > last))
+        add("warning", "backups", f"no successful backup {since} — {nfail} failed after it", f"{src} BACKUP_CREATED end_time", "HC-12.3")
+
+    # HC-12.4 — timings and sizes of the successful ones.
+    durs = sorted(d for d in (dur(r) for r in ok) if d is not None and d >= 0)
+    if durs:
+        p50 = durs[(len(durs) - 1) // 2]
+        rates = sorted((num(r.get("total_size")) or 0) / d for r, d in ((r, dur(r)) for r in ok) if d and d > 0)
+        rate = f", median {human(rates[(len(rates) - 1) // 2])}/s" if rates else ""
+        restores = sum(1 for r in ops if r.get("operation") == "restore")
+        add("info", "backups", f"{len(ok)} successful backup(s), {len(backups) - len(ok)} not, {restores} restore(s) in the window",
+            f"duration p50 {human_s(p50)}, max {human_s(durs[-1])}{rate}; last success {last:%Y-%m-%d %H:%M:%S} — {src}", "HC-12.4")
+
+    # Settings that decided slow backups: a stale low backup_threads.
+    for r in read_jsonl(first("system.settings_*.jsonl", base)):
+        if r.get("name") in ("backup_threads", "restore_threads") and str(r.get("changed")) in ("1", "true") and (num(r.get("value")) or 99) <= 8:
+            add("info", "backups", f"{r.get('name')} = {r.get('value')} — a low value makes large backups / restores many times slower",
+                "system.settings (changed); the default is 16 (P-77)", "HC-12.4/P-77")
+
+
 def lag_and_schedule_pool_checks(base: str, add) -> None:
     """HC-3.24 (replication delay per host per hour) and HC-3.25 (schedule
     pool task types)."""
@@ -2007,6 +2126,7 @@ def analyse(base: str):
     distribution_queue_checks(base, add)
     memory_checks(base, add)
     cloud_patterns_checks(base, add)
+    backup_checks(base, add)
     config_merge_checks(base, add)
     th = read_jsonl(first("system.text_log_histogram_1_day_*.jsonl", base))
     if th:
@@ -2114,12 +2234,18 @@ def analyse(base: str):
             if grants:
                 add("warning", "coverage", f"{len(grants)} collector(s) failed on grants (497) — the bundle is narrowed to what the collector's user may read",
                     ", ".join(r["name"] for r in grants), "HC-0")
-            absent = [r for r in failed if r not in timeouts and r not in grants
+            # backup_log is created by the server's first backup; before it,
+            # merge(system, '^backup_log') finds no table (code 36).
+            no_backup_log = [r for r in failed if r["name"].startswith("system.backup_log") and "table function merge" in r["error"]]
+            if no_backup_log:
+                add("info", "backups", "no backup_log yet — no BACKUP or RESTORE has run since the table was enabled (or backup_log is disabled in the server config)",
+                    "execution_log.txt: " + no_backup_log[0]["name"] + " — merge() found no backup_log table; nothing to judge, not a broken collector", "HC-12")
+            absent = [r for r in failed if r not in timeouts and r not in grants and r not in no_backup_log
                       and ("Code: 60" in r["error"] or "UNKNOWN_TABLE" in r["error"] or "Code: 139" in r["error"] or "NO_ELEMENTS_IN_CONFIG" in r["error"] or "Code: 81" in r["error"])]
             if absent:
                 add("info", "coverage", f"{len(absent)} collector(s) did not run because the table or config is not present on this server — their files are absent, not empty",
                     "; ".join(f"{r['name']}: {r['error'][:70]}" for r in absent[:6]), "HC-0")
-            other = [r for r in failed if r not in timeouts and r not in grants and r not in absent]
+            other = [r for r in failed if r not in timeouts and r not in grants and r not in absent and r not in no_backup_log]
             if other:
                 add("warning", "coverage", f"{len(other)} collector(s) failed for another reason (syntax, unknown column, network, write error) — evidence is missing, not absent",
                     "; ".join(f"{r['name']}: {r['error'][:90]}" for r in other[:6]), "HC-0")

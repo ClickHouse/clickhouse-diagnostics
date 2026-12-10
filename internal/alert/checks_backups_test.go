@@ -1,0 +1,131 @@
+package alert
+
+import (
+	"strings"
+	"testing"
+)
+
+// fixtureNow is 2026-10-29 12:00:00 (system.version collected_at).
+func bkVersion() []row {
+	return []row{{"version": "26.7.1.1", "hostname": "h1", "timezone": "UTC", "collected_at": fixtureNow}}
+}
+
+func TestCheck_BackupFailed(t *testing.T) {
+	b := fixture(t, map[string][]row{"system.version": bkVersion(), "system.backup_log_30_days": {
+		{"hostname": "h1", "id": "a", "operation": "restore", "final_status": "RESTORE_FAILED", "error_code": "608", "error": "Code: 608. already contains some data",
+			"start_time": "2026-10-29 09:00:00.000000", "end_time": "2026-10-29 10:00:00.000000", "duration_ms": "3600000"},
+		{"hostname": "h1", "id": "b", "operation": "backup", "final_status": "BACKUP_FAILED", "error_code": "499",
+			"start_time": "2026-10-27 01:00:00.000000", "end_time": "2026-10-27 02:00:00.000000", "duration_ms": "3600000"},
+		{"hostname": "h1", "id": "c", "operation": "backup", "final_status": "BACKUP_CREATED",
+			"start_time": "2026-10-29 03:00:00.000000", "end_time": "2026-10-29 03:30:00.000000", "duration_ms": "1800000"},
+		// Gov: no text, the code and has_error.
+		{"hostname": "H", "id": "d", "operation": "backup", "final_status": "BACKUP_FAILED", "error_code": "159", "has_error": 1,
+			"start_time": "2026-10-29 01:00:00.000000", "end_time": "2026-10-29 02:00:00.000000", "duration_ms": "3600000"},
+	}})
+	rows := runCheck(t, "backup_failed", "onprem", b)
+	if len(rows) != 2 || rows[0]["status"] != "RESTORE_FAILED" || rows[0]["error_code"] != int64(608) || rows[0]["duration"] != "1h0m0s" ||
+		rows[1]["error_code"] != int64(159) || !strings.Contains(rows[1]["error"].(string), "not collected in gov") {
+		t.Fatalf("rows: %v", rows)
+	}
+	c, _ := lookupCheck("go:backup_failed")
+	if _, err := c(fixture(t, map[string][]row{"system.version": bkVersion()}), "onprem"); !isNotCollected(err) {
+		t.Fatalf("missing file: want NotCollected, got %v", err)
+	}
+}
+
+func TestCheck_BackupStuck(t *testing.T) {
+	log := []row{
+		// A 2 TB backup succeeded before: a running backup is judged as a
+		// 2 TB one (10 h), whatever it has written so far.
+		{"hostname": "h1", "id": "old", "operation": "backup", "final_status": "BACKUP_CREATED", "total_size": "2000000000000",
+			"start_time": "2026-10-28 00:00:00.000000", "end_time": "2026-10-28 06:00:00.000000"},
+		// The log stops at its start status and it is not running: killed.
+		{"hostname": "h1", "id": "gone", "operation": "backup", "final_status": "CREATING_BACKUP",
+			"start_time": "2026-10-29 07:00:00.000000", "end_time": ""},
+		// Running (listed in system.backups): not killed.
+		{"hostname": "h1", "id": "run1", "operation": "backup", "final_status": "CREATING_BACKUP",
+			"start_time": "2026-10-29 01:00:00.000000", "end_time": ""},
+	}
+	running := []row{
+		{"id": "run1", "name": "S3('b/run1')", "status": "CREATING_BACKUP", "start_time": "2026-10-29 01:00:00.000000", "total_size": "300000000000"},                                                          // 11 h → stuck (2 TB history)
+		{"id": "run2", "name": "S3('b/run2')", "status": "CREATING_BACKUP", "start_time": "2026-10-29 07:00:00.000000", "total_size": "100000000000"},                                                          // 5 h < 10 h
+		{"id": "r1", "name": "S3('b/x')", "status": "RESTORING", "start_time": "2026-10-29 07:00:00.000000", "total_size": "500000000000", "num_files": "10", "files_read": "4", "bytes_read": "200000000000"}, // 5 h, 500 GB → stuck
+		{"id": "r2", "name": "S3('b/y')", "status": "RESTORING", "start_time": "2026-10-29 07:00:00.000000", "total_size": "3000000000000"},                                                                    // 5 h, 3 TB → fine
+		{"id": "done", "name": "S3('b/z')", "status": "BACKUP_CREATED", "start_time": "2026-10-28 01:00:00.000000", "total_size": "1"},
+	}
+	rows := runCheck(t, "backup_stuck", "onprem", fixture(t, map[string][]row{"system.version": bkVersion(), "system.backup_log_30_days": log, "system.backups": running}))
+	got := map[string]string{}
+	for _, r := range rows {
+		got[r["name"].(string)+"|"+r["status"].(string)] = r["state"].(string)
+	}
+	if len(rows) != 3 || got["S3('b/run1')|CREATING_BACKUP"] != "stuck" || got["S3('b/x')|RESTORING"] != "stuck" || got["|CREATING_BACKUP"] != "killed" {
+		t.Fatalf("rows: %v", rows)
+	}
+	for _, r := range rows {
+		if r["name"] == "S3('b/run1')" && (r["limit"] != "10h0m0s" || r["expected_size"] != "1.82 TiB") {
+			t.Fatalf("run1 judged against the 2 TB history: %v", r)
+		}
+		if r["name"] == "S3('b/x')" && r["progress"] != "186.26 GiB / 465.66 GiB" {
+			t.Fatalf("restore progress: %v", r)
+		}
+	}
+
+	// No history and under 1 TB written after 4 h: slow, not stuck.
+	rows = runCheck(t, "backup_stuck", "onprem", fixture(t, map[string][]row{"system.version": bkVersion(), "system.backups": {
+		{"id": "n", "name": "S3('b/new')", "status": "CREATING_BACKUP", "start_time": "2026-10-29 07:00:00.000000", "total_size": "100000000000"},
+	}}))
+	if len(rows) != 1 || rows[0]["state"] != "slow" {
+		t.Fatalf("first backup with no history: %v", rows)
+	}
+}
+
+func TestCheck_BackupStale(t *testing.T) {
+	op := func(id, st, end string) row {
+		return row{"hostname": "h1", "id": id, "operation": "backup", "final_status": st, "end_time": end}
+	}
+	rows := runCheck(t, "backup_stale", "onprem", fixture(t, map[string][]row{"system.version": bkVersion(), "system.backup_log_30_days": {
+		op("1", "BACKUP_CREATED", "2026-10-26 03:00:00.000000"),
+		op("2", "BACKUP_FAILED", "2026-10-27 03:10:00.000000"),
+		op("3", "BACKUP_FAILED", "2026-10-28 03:10:00.000000"),
+	}}))
+	if len(rows) != 1 || rows[0]["last_success"] != "2026-10-26 03:00:00" || rows[0]["failed_since"] != int64(2) || rows[0]["age"] != "81h0m0s" {
+		t.Fatalf("stale: %v", rows)
+	}
+	if rows := runCheck(t, "backup_stale", "onprem", fixture(t, map[string][]row{"system.version": bkVersion(), "system.backup_log_30_days": {
+		op("1", "BACKUP_CREATED", "2026-10-29 03:00:00.000000"),
+	}})); len(rows) != 0 {
+		t.Fatalf("a success 9 h ago is stale: %v", rows)
+	}
+	// Only restores in the window: no schedule to judge.
+	if rows := runCheck(t, "backup_stale", "onprem", fixture(t, map[string][]row{"system.version": bkVersion(), "system.backup_log_30_days": {
+		{"hostname": "h1", "id": "r", "operation": "restore", "final_status": "RESTORED", "end_time": "2026-10-20 03:00:00.000000"},
+	}})); len(rows) != 0 {
+		t.Fatalf("restores only: %v", rows)
+	}
+}
+
+// Review on the lab: backup_log is flushed every 7.5 s, so an operation that
+// ended just before collection is only in system.backups. Its terminal row
+// counts as history for failures and staleness.
+func TestCheck_BackupOpsIncludeUnflushed(t *testing.T) {
+	b := fixture(t, map[string][]row{"system.version": bkVersion(),
+		"system.backup_log_30_days": {
+			{"hostname": "h1", "id": "old", "operation": "backup", "final_status": "BACKUP_CREATED",
+				"start_time": "2026-10-25 03:00:00.000000", "end_time": "2026-10-25 03:30:00.000000", "duration_ms": "1800000"},
+		},
+		"system.backups": {
+			{"id": "new_fail", "name": "S3('b/n')", "status": "BACKUP_FAILED", "error": "Code: 598. DB::Exception: Backup already exists",
+				"error_code": "598", "start_time": "2026-10-29 11:58:00.000000", "end_time": "2026-10-29 11:58:01.000000"},
+			{"id": "new_ok", "name": "S3('b/m')", "status": "BACKUP_CREATED", "total_size": "10",
+				"start_time": "2026-10-29 11:59:00.000000", "end_time": "2026-10-29 11:59:30.000000"},
+			// Also in the log: counted once.
+			{"id": "old", "name": "S3('b/o')", "status": "BACKUP_CREATED", "start_time": "2026-10-25 03:00:00.000000", "end_time": "2026-10-25 03:30:00.000000"},
+		},
+	})
+	if rows := runCheck(t, "backup_failed", "onprem", b); len(rows) != 1 || rows[0]["error_code"] != int64(598) || rows[0]["duration"] != "1s" {
+		t.Fatalf("unflushed failure: %v", rows)
+	}
+	if rows := runCheck(t, "backup_stale", "onprem", b); len(rows) != 0 {
+		t.Fatalf("a success 30 s before collection, only in system.backups, is stale: %v", rows)
+	}
+}

@@ -1,0 +1,30 @@
+# 23.12 rung only: its source is collected from 23.12.
+name: backup_stale
+title: "No successful backup in 48 hours"
+severity: warning
+description: |
+  Backups ran in the window (up to 30 days; 7 in an essential collection),
+  but none succeeded in the 48 hours before collection. The last success and
+  the failures since are in the message. When backups are failing with no
+  rows at all in system.backup_log, the failure is upstream of the BACKUP
+  statement (the scheduler or operator that should start it).
+tags:
+  - backups
+  - reliability
+
+check: go:backup_stale
+source:
+  - system.backup_log_30_days
+query: |
+  SELECT
+    toString(maxIf(bl.end_time, bl.status = 'BACKUP_CREATED')) AS last_success,
+    argMaxIf(bl.name, bl.end_time, bl.status = 'BACKUP_CREATED') AS last_success_name,
+    formatReadableTimeDelta(dateDiff('second', maxIf(bl.end_time, bl.status = 'BACKUP_CREATED'), now())) AS age,
+    uniqExactIf(bl.id, bl.status IN ('CREATING_BACKUP', 'BACKUP_CREATED', 'BACKUP_FAILED')) AS backups_in_window,
+    countIf(bl.status = 'BACKUP_FAILED') AS failed_since
+  FROM {sys.backup_log} AS bl
+  WHERE bl.event_date >= today() - 30
+  HAVING backups_in_window > 0
+     AND maxIf(bl.end_time, bl.status = 'BACKUP_CREATED') < now() - INTERVAL 48 HOUR
+
+message: "last successful backup: {last_success} ({last_success_name}, {age} ago); {failed_since} failed since; {backups_in_window} backups in the window"

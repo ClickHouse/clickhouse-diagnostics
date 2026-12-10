@@ -255,6 +255,11 @@ func TestFindVersionedFiles_RealRepoDirs(t *testing.T) {
 		// and has no root twin on purpose — on an older server the check is
 		// not applicable, not failed.
 		"alerts/keeper_xid_renewal_due.yaml": true,
+		// Their sources, system.backups and system.backup_log_30_days, are
+		// collected from 23.12 only.
+		"alerts/backup_failed.yaml": true,
+		"alerts/backup_stuck.yaml":  true,
+		"alerts/backup_stale.yaml":  true,
 		// Its source, system.distribution_queue, is collected from 23.3 only.
 		"alerts/distribution_queue_backlog.yaml": true,
 	}

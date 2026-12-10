@@ -197,6 +197,16 @@ Mirrors `hostChecks()` in `internal/dashboard/generator.go`; only the first thre
 | 10.13 | `configuration/merge_report.txt` | the merged config is older than the server's start | warning | The server did not rebuild it from the sources when it started — a source failed to load. Same evidence as 10.12. |
 | 10.14 | `configuration/merge_report.txt` | a restart-only server setting (`changeable_without_restart = No`) whose running value comes from a file changed since the start | info | *Possibly* not live yet: if the value is new it takes effect only after a restart, and `system.server_settings` may already show it after a reload. The file's time cannot prove the value changed — ask what was edited, or compare with an earlier bundle. |
 
+## HC-12 Backups and restores
+
+| ID | Source | Rule | Severity | Meaning |
+|---|---|---|---|---|
+| 12.1 | `system.backup_log_30_days` (≥ 23.12; one row per operation) | `final_status` BACKUP_FAILED / RESTORE_FAILED with `end_time` in the 24 h before `system.version.collected_at` | warning | Name the cause from `error_code` (P-76): 159 after ~3600 s = a `max_execution_time` from the profile applied to the backup; 499 = throttling / Access Denied / object vanished (read the text); 241; 999; 598; 608; 253. An ASYNC backup returns success to the client: the failure is only here. Alert `backup_failed`. |
+| 12.2 | `system.backups` (running), `system.backup_log_30_days` | running longer than its size allows — ≥ 1 TB: 10 h, below: 4 h (a backup's expected size = the largest successful backup the host made in the window; none and < 1 TB written → "slow"); `final_status` still CREATING_BACKUP / RESTORING and not running → killed | warning | Stuck, slow or killed (restart, crash, pod drain — `system.backups` is lost on restart, only the log keeps it). Alert `backup_stuck`. P-77. |
+| 12.3 | `system.backup_log_30_days` | backups ran in the window, none BACKUP_CREATED in the 48 h before collection | warning | The schedule is failing. With no rows at all while backups are expected, the failure is upstream of the BACKUP statement (the scheduler / operator). Alert `backup_stale`. |
+| 12.4 | `system.backup_log_30_days`, `system.settings` | successful backups: count, duration p50 / max, size ÷ duration; `backup_threads` / `restore_threads` changed to ≤ 8 | info | The baseline for "slow"; a stale low thread count makes large backups many times slower (P-77). |
+| 12 | `execution_log.txt` | `system.backup_log_30_days` failed with "Error while executing table function merge" (code 36) | info | No backup_log table yet: no BACKUP / RESTORE since it was enabled, or it is disabled — nothing to judge, not a broken collector. |
+
 ## HC-11 Logs
 
 | # | Source | Rule | Severity | Meaning / next |

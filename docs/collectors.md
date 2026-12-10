@@ -47,7 +47,7 @@ On a server too busy for a day of logs — the read fails on memory (241) or tim
 | `logs/` (onprem) | Restarts, startup warnings, fatal stacks, the first error of an incident | System tables lose this on restart; the log files keep it. |
 | `keeper/<host>_<port>.txt` (onprem, gov with the host hashed) | What each Keeper member says about itself: leader or follower, Raft log position, snapshot size and transfer settings, outstanding requests, its own latency, znode count, version | A Keeper-latency or session-loss finding is settled on the Keeper side; no `system.*` table carries these. |
 | `configuration/` | Which settings deviate from defaults | Memory limits, pools, Keeper, storage policies, log-table TTLs — with credentials removed. |
-| Alert results + `dashboard.html` | What is already over a threshold | 20 read-only rules give the headline before anyone reads a file. |
+| Alert results + `dashboard.html` | What is already over a threshold | 23 read-only rules give the headline before anyone reads a file. |
 
 Details per file (columns, windows, gov differences) are in [Modes and Query Layout](modes.md#modes-and-query-layout) and, for readers of the bundle, in `skills/clickhouse-diagnostic/references/file-guide.md`.
 
