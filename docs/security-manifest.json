@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "tool": "clickhouse-diagnostic",
-  "inputs_sha256": "8295a75f76ff2ab0294f75a49e980ef7fe42ed51111c81c73d45e159ecb344c3",
+  "inputs_sha256": "f3fe3eb0ff0303bbc983f5e230925388892312b439e3221d5e81d3e13d5fa6d3",
   "scope": [
     "Every statement sent to ClickHouse is a read-only SELECT (or EXPLAIN ESTIMATE in -dry-run), validated before sending (no ';', no DML/DDL keyword) and sent with readonly=1.",
     "Only tables of the system database are queried; no customer table is ever selected.",
@@ -865,7 +865,7 @@
               "file": "queries.onprem/23.12.1.0/system.backup_log_30_days.sql",
               "applies_from": "23.12.1.0",
               "applies_before": "24.8.1.0",
-              "sha256": "73062fb693495663a6b53def96c3eb78dfd58ce2dd15a9cac87b7e1891686e73",
+              "sha256": "c9d7827e6f6dd4fec40f40b59f08bf90c10c92e4df70db142de4b5d372c4831e",
               "tier": "essential",
               "tables": [
                 "system.* matching '^backup_log'"
@@ -887,7 +887,7 @@
                 {
                   "name": "base_backup_name",
                   "expr": "any(base_backup_name)",
-                  "class": "metadata"
+                  "class": "identifier"
                 },
                 {
                   "name": "operation",
@@ -902,7 +902,7 @@
                 {
                   "name": "error",
                   "expr": "argMax(error, ts)",
-                  "class": "metadata"
+                  "class": "free_text"
                 },
                 {
                   "name": "error_code",
@@ -965,12 +965,12 @@
                   "class": "metadata"
                 }
               ],
-              "sql": "-- tier: essential\n-- essential-lookback: 10d\n-- One row per backup / restore operation over the window, from backup_log\n-- (persistent, unlike system.backups). Each operation logs a start row\n-- (CREATING_BACKUP / RESTORING, end_time = 1970-01-01, counters 0) and a\n-- terminal one; final_status is the latest, the duration counts terminal\n-- operations only (a start row alone would give about -56 years). An\n-- operation whose final_status is still a start status was killed (restart,\n-- crash, pod drain) or is running — system.backups says which.\n-- merge(system, '^backup_log'): servers rotate the table to backup_log_N on\n-- schema changes, and history lives there too. The table stays tiny (two\n-- rows per operation), so an essential run keeps 10 days, not 1: a daily\n-- schedule needs more than one run to judge. No root file: backup_log arrived\n-- around 23.9 and this collector's floor is 23.12; query_id is added on the 24.8 rung.\nSELECT\n    hostname,\n    id,\n    any(name) AS name,\n    any(base_backup_name) AS base_backup_name,\n    if(countIf(status IN ('RESTORING', 'RESTORED', 'RESTORE_FAILED', 'RESTORE_CANCELLED')) > 0, 'restore', 'backup') AS operation,\n    argMax(status, ts) AS final_status,\n    argMax(error, ts) AS error,\n    argMax(error_code, ts) AS error_code,\n    count() AS log_rows,\n    toString(min(started)) AS start_time,\n    if(max(ended) > toDateTime64(0, 6), toString(max(ended)), '') AS end_time,\n    if(max(ended) > toDateTime64(0, 6), dateDiff('millisecond', min(started), max(ended)), NULL) AS duration_ms,\n    argMax(num_files, ts) AS num_files,\n    argMax(total_size, ts) AS total_size,\n    argMax(num_entries, ts) AS num_entries,\n    argMax(uncompressed_size, ts) AS uncompressed_size,\n    argMax(compressed_size, ts) AS compressed_size,\n    argMax(files_read, ts) AS files_read,\n    argMax(bytes_read, ts) AS bytes_read\nFROM\n(\n    SELECT\n        bl.hostname AS hostname,\n        bl.id AS id,\n        bl.name AS name,\n        bl.base_backup_name AS base_backup_name,\n        toString(bl.status) AS status,\n        bl.event_time_microseconds AS ts,\n        leftUTF8(bl.error, 500) AS error,\n        if(position(bl.error, 'Code: ') > 0,\n       toUInt32OrZero(splitByNonAlpha(substring(bl.error, position(bl.error, 'Code: ') + 6))[1]), 0) AS error_code,\n        bl.start_time AS started,\n        bl.end_time AS ended,\n        bl.num_files AS num_files,\n        bl.total_size AS total_size,\n        bl.num_entries AS num_entries,\n        bl.uncompressed_size AS uncompressed_size,\n        bl.compressed_size AS compressed_size,\n        bl.files_read AS files_read,\n        bl.bytes_read AS bytes_read\n    FROM merge(system, '^backup_log') AS bl\n    WHERE bl.event_date >= toDate(now() - INTERVAL 30 DAY) AND bl.event_time_microseconds <= now()\n)\nGROUP BY hostname, id\nORDER BY start_time DESC\nLIMIT 2000"
+              "sql": "-- tier: essential\n-- essential-lookback: 10d\n-- One row per backup / restore operation over the window, from backup_log\n-- (persistent, unlike system.backups). Each operation logs a start row\n-- (CREATING_BACKUP / RESTORING, end_time = 1970-01-01, counters 0) and a\n-- terminal one; final_status is the latest, the duration counts terminal\n-- operations only (a start row alone would give about -56 years). An\n-- operation whose final_status is still a start status was killed (restart,\n-- crash, pod drain) or is running — system.backups says which.\n-- merge(system, '^backup_log'): servers rotate the table to backup_log_N on\n-- schema changes, and history lives there too. The table stays tiny (two\n-- rows per operation), so an essential run keeps 10 days, not 1: a daily\n-- schedule needs more than one run to judge. No root file: backup_log arrived\n-- around 23.9 and this collector's floor is 23.12; query_id is added on the 24.8 rung.\nSELECT\n    hostname,\n    id,\n    any(name) AS name,\n    any(base_backup_name) AS base_backup_name,\n    if(countIf(status IN ('RESTORING', 'RESTORED', 'RESTORE_FAILED', 'RESTORE_CANCELLED')) > 0, 'restore', 'backup') AS operation,\n    argMax(status, ts) AS final_status,\n    argMax(error, ts) AS error,\n    argMax(error_code, ts) AS error_code,\n    count() AS log_rows,\n    toString(min(started)) AS start_time,\n    if(max(ended) > toDateTime64(0, 6), toString(max(ended)), '') AS end_time,\n    if(max(ended) > toDateTime64(0, 6), dateDiff('millisecond', min(started), max(ended)), NULL) AS duration_ms,\n    argMax(num_files, ts) AS num_files,\n    argMax(total_size, ts) AS total_size,\n    argMax(num_entries, ts) AS num_entries,\n    argMax(uncompressed_size, ts) AS uncompressed_size,\n    argMax(compressed_size, ts) AS compressed_size,\n    argMax(files_read, ts) AS files_read,\n    argMax(bytes_read, ts) AS bytes_read\nFROM\n(\n    SELECT\n        bl.hostname AS hostname,\n        bl.id AS id,\n        bl.name AS name,\n        bl.base_backup_name AS base_backup_name,\n        toString(bl.status) AS status,\n        bl.event_time_microseconds AS ts,\n        leftUTF8(bl.error, 500) AS error,\n        toUInt32OrZero(extract(bl.error, 'Code: ([0-9]+)')) AS error_code,\n        bl.start_time AS started,\n        bl.end_time AS ended,\n        bl.num_files AS num_files,\n        bl.total_size AS total_size,\n        bl.num_entries AS num_entries,\n        bl.uncompressed_size AS uncompressed_size,\n        bl.compressed_size AS compressed_size,\n        bl.files_read AS files_read,\n        bl.bytes_read AS bytes_read\n    FROM merge(system, '^backup_log') AS bl\n    WHERE bl.event_date >= toDate(now() - INTERVAL 30 DAY)\n      AND bl.event_time_microseconds >= now() - INTERVAL 30 DAY AND bl.event_time_microseconds <= now()\n)\nGROUP BY hostname, id\nORDER BY start_time DESC\nLIMIT 2000"
             },
             {
               "file": "queries.onprem/24.8.1.0/system.backup_log_30_days.sql",
               "applies_from": "24.8.1.0",
-              "sha256": "d90aab948521e973ef3c0b2c656893cbf2aab75f0632ed13052f803999fe548a",
+              "sha256": "37da44222ee0955ca956a9dec4c5f7b7e4a0158f7eba56a64a3b1fd8028f47cd",
               "tier": "essential",
               "tables": [
                 "system.* matching '^backup_log'"
@@ -992,7 +992,7 @@
                 {
                   "name": "base_backup_name",
                   "expr": "any(base_backup_name)",
-                  "class": "metadata"
+                  "class": "identifier"
                 },
                 {
                   "name": "query_id",
@@ -1012,7 +1012,7 @@
                 {
                   "name": "error",
                   "expr": "argMax(error, ts)",
-                  "class": "metadata"
+                  "class": "free_text"
                 },
                 {
                   "name": "error_code",
@@ -1075,7 +1075,7 @@
                   "class": "metadata"
                 }
               ],
-              "sql": "-- tier: essential\n-- essential-lookback: 10d\n-- One row per backup / restore operation over the window, from backup_log\n-- (persistent, unlike system.backups). Each operation logs a start row\n-- (CREATING_BACKUP / RESTORING, end_time = 1970-01-01, counters 0) and a\n-- terminal one; final_status is the latest, the duration counts terminal\n-- operations only (a start row alone would give about -56 years). An\n-- operation whose final_status is still a start status was killed (restart,\n-- crash, pod drain) or is running — system.backups says which.\n-- merge(system, '^backup_log'): servers rotate the table to backup_log_N on\n-- schema changes, and history lives there too. The table stays tiny (two\n-- rows per operation), so an essential run keeps 10 days, not 1: a daily\n-- schedule needs more than one run to judge. No root file: backup_log arrived\n-- around 23.9 and this collector's floor is 23.12; query_id and event_time from 24.8.\nSELECT\n    hostname,\n    id,\n    any(name) AS name,\n    any(base_backup_name) AS base_backup_name,\n    any(query_id) AS query_id,\n    if(countIf(status IN ('RESTORING', 'RESTORED', 'RESTORE_FAILED', 'RESTORE_CANCELLED')) > 0, 'restore', 'backup') AS operation,\n    argMax(status, ts) AS final_status,\n    argMax(error, ts) AS error,\n    argMax(error_code, ts) AS error_code,\n    count() AS log_rows,\n    toString(min(started)) AS start_time,\n    if(max(ended) > toDateTime64(0, 6), toString(max(ended)), '') AS end_time,\n    if(max(ended) > toDateTime64(0, 6), dateDiff('millisecond', min(started), max(ended)), NULL) AS duration_ms,\n    argMax(num_files, ts) AS num_files,\n    argMax(total_size, ts) AS total_size,\n    argMax(num_entries, ts) AS num_entries,\n    argMax(uncompressed_size, ts) AS uncompressed_size,\n    argMax(compressed_size, ts) AS compressed_size,\n    argMax(files_read, ts) AS files_read,\n    argMax(bytes_read, ts) AS bytes_read\nFROM\n(\n    SELECT\n        bl.hostname AS hostname,\n        bl.id AS id,\n        bl.name AS name,\n        bl.base_backup_name AS base_backup_name,\n        bl.query_id AS query_id,\n        toString(bl.status) AS status,\n        bl.event_time_microseconds AS ts,\n        leftUTF8(bl.error, 500) AS error,\n        if(position(bl.error, 'Code: ') > 0,\n       toUInt32OrZero(splitByNonAlpha(substring(bl.error, position(bl.error, 'Code: ') + 6))[1]), 0) AS error_code,\n        bl.start_time AS started,\n        bl.end_time AS ended,\n        bl.num_files AS num_files,\n        bl.total_size AS total_size,\n        bl.num_entries AS num_entries,\n        bl.uncompressed_size AS uncompressed_size,\n        bl.compressed_size AS compressed_size,\n        bl.files_read AS files_read,\n        bl.bytes_read AS bytes_read\n    FROM merge(system, '^backup_log') AS bl\n    WHERE bl.event_date >= toDate(now() - INTERVAL 30 DAY) AND bl.event_time_microseconds <= now()\n)\nGROUP BY hostname, id\nORDER BY start_time DESC\nLIMIT 2000"
+              "sql": "-- tier: essential\n-- essential-lookback: 10d\n-- One row per backup / restore operation over the window, from backup_log\n-- (persistent, unlike system.backups). Each operation logs a start row\n-- (CREATING_BACKUP / RESTORING, end_time = 1970-01-01, counters 0) and a\n-- terminal one; final_status is the latest, the duration counts terminal\n-- operations only (a start row alone would give about -56 years). An\n-- operation whose final_status is still a start status was killed (restart,\n-- crash, pod drain) or is running — system.backups says which.\n-- merge(system, '^backup_log'): servers rotate the table to backup_log_N on\n-- schema changes, and history lives there too. The table stays tiny (two\n-- rows per operation), so an essential run keeps 10 days, not 1: a daily\n-- schedule needs more than one run to judge. No root file: backup_log arrived\n-- around 23.9 and this collector's floor is 23.12; query_id and event_time from 24.8.\nSELECT\n    hostname,\n    id,\n    any(name) AS name,\n    any(base_backup_name) AS base_backup_name,\n    any(query_id) AS query_id,\n    if(countIf(status IN ('RESTORING', 'RESTORED', 'RESTORE_FAILED', 'RESTORE_CANCELLED')) > 0, 'restore', 'backup') AS operation,\n    argMax(status, ts) AS final_status,\n    argMax(error, ts) AS error,\n    argMax(error_code, ts) AS error_code,\n    count() AS log_rows,\n    toString(min(started)) AS start_time,\n    if(max(ended) > toDateTime64(0, 6), toString(max(ended)), '') AS end_time,\n    if(max(ended) > toDateTime64(0, 6), dateDiff('millisecond', min(started), max(ended)), NULL) AS duration_ms,\n    argMax(num_files, ts) AS num_files,\n    argMax(total_size, ts) AS total_size,\n    argMax(num_entries, ts) AS num_entries,\n    argMax(uncompressed_size, ts) AS uncompressed_size,\n    argMax(compressed_size, ts) AS compressed_size,\n    argMax(files_read, ts) AS files_read,\n    argMax(bytes_read, ts) AS bytes_read\nFROM\n(\n    SELECT\n        bl.hostname AS hostname,\n        bl.id AS id,\n        bl.name AS name,\n        bl.base_backup_name AS base_backup_name,\n        bl.query_id AS query_id,\n        toString(bl.status) AS status,\n        bl.event_time_microseconds AS ts,\n        leftUTF8(bl.error, 500) AS error,\n        toUInt32OrZero(extract(bl.error, 'Code: ([0-9]+)')) AS error_code,\n        bl.start_time AS started,\n        bl.end_time AS ended,\n        bl.num_files AS num_files,\n        bl.total_size AS total_size,\n        bl.num_entries AS num_entries,\n        bl.uncompressed_size AS uncompressed_size,\n        bl.compressed_size AS compressed_size,\n        bl.files_read AS files_read,\n        bl.bytes_read AS bytes_read\n    FROM merge(system, '^backup_log') AS bl\n    WHERE bl.event_date >= toDate(now() - INTERVAL 30 DAY)\n      AND bl.event_time_microseconds >= now() - INTERVAL 30 DAY AND bl.event_time_microseconds <= now()\n)\nGROUP BY hostname, id\nORDER BY start_time DESC\nLIMIT 2000"
             }
           ]
         },
@@ -1086,7 +1086,7 @@
               "file": "queries.onprem/23.12.1.0/system.backups.sql",
               "applies_from": "23.12.1.0",
               "applies_before": "24.8.1.0",
-              "sha256": "551297842fb06bd76892f8c990577d36169870875f7b697d14f47b316e869b4f",
+              "sha256": "3eef574e841334fa8301bf016e1c5a25f03e71c3b460ba389c8c3251c99358b1",
               "tier": "essential",
               "tables": [
                 "system.backups"
@@ -1105,7 +1105,7 @@
                 {
                   "name": "base_backup_name",
                   "expr": "b.base_backup_name",
-                  "class": "metadata"
+                  "class": "identifier"
                 },
                 {
                   "name": "status",
@@ -1115,11 +1115,11 @@
                 {
                   "name": "error",
                   "expr": "leftUTF8(b.error, 500)",
-                  "class": "metadata"
+                  "class": "free_text"
                 },
                 {
                   "name": "error_code",
-                  "expr": "if(position(b.error, 'Code: ') > 0, toUInt32OrZero(splitByNonAlpha(substring(b.error, position(b.error, 'Code: ') + 6))[1]), 0)",
+                  "expr": "toUInt32OrZero(extract(b.error, 'Code: ([0-9]+)'))",
                   "class": "metadata"
                 },
                 {
@@ -1203,12 +1203,12 @@
                   "class": "metadata"
                 }
               ],
-              "sql": "-- tier: essential\n-- Backups and restores this server ran since it started: system.backups is an\n-- in-memory list (lost on restart), latest status only, one row per operation.\n-- For a running BACKUP, total_size / num_files are what has been written so\n-- far; for a RESTORE they are the backup's full size, and files_read /\n-- bytes_read its progress. ProfileEvents names the phase that took the time:\n-- collecting entries, preparing file infos (checksums), writing metadata.\n-- No settings / engine_settings (26.7+): they can carry the destination's\n-- credentials. No root file: base_backup_name and ProfileEvents arrived in\n-- 23.12, the floor of this collector; query_id is added on the 24.8 rung.\nSELECT\n    b.id AS id,\n    b.name AS name,\n    b.base_backup_name AS base_backup_name,\n    toString(b.status) AS status,\n    leftUTF8(b.error, 500) AS error,\n    if(position(b.error, 'Code: ') > 0,\n       toUInt32OrZero(splitByNonAlpha(substring(b.error, position(b.error, 'Code: ') + 6))[1]), 0) AS error_code,\n    toString(b.start_time) AS start_time,\n    if(b.end_time > toDateTime64(0, 6), toString(b.end_time), '') AS end_time,\n    b.num_files AS num_files,\n    b.total_size AS total_size,\n    b.num_entries AS num_entries,\n    b.uncompressed_size AS uncompressed_size,\n    b.compressed_size AS compressed_size,\n    b.files_read AS files_read,\n    b.bytes_read AS bytes_read,\n    b.ProfileEvents['BackupEntriesCollectorMicroseconds'] AS collect_entries_us,\n    b.ProfileEvents['BackupPreparingFileInfosMicroseconds'] AS prepare_file_infos_us,\n    b.ProfileEvents['BackupWriteMetadataMicroseconds'] AS write_metadata_us,\n    b.ProfileEvents['BackupReadRemoteBytesToCalculateChecksums'] AS checksum_remote_read_bytes,\n    b.ProfileEvents['ReadBufferFromS3Bytes'] AS s3_read_bytes,\n    b.ProfileEvents['WriteBufferFromS3Bytes'] AS s3_written_bytes,\n    b.ProfileEvents['S3CopyObject'] + b.ProfileEvents['S3UploadPartCopy'] AS s3_native_copies\nFROM system.backups AS b\nORDER BY start_time DESC\nLIMIT 1000"
+              "sql": "-- tier: essential\n-- Backups and restores this server ran since it started: system.backups is an\n-- in-memory list (lost on restart), latest status only, one row per operation.\n-- For a running BACKUP, total_size / num_files are what has been written so\n-- far; for a RESTORE they are the backup's full size, and files_read /\n-- bytes_read its progress. ProfileEvents names the phase that took the time:\n-- collecting entries, preparing file infos (checksums), writing metadata.\n-- No settings / engine_settings (26.7+): they can carry the destination's\n-- credentials. No root file: base_backup_name and ProfileEvents arrived in\n-- 23.12, the floor of this collector; query_id is added on the 24.8 rung.\nSELECT\n    b.id AS id,\n    b.name AS name,\n    b.base_backup_name AS base_backup_name,\n    toString(b.status) AS status,\n    leftUTF8(b.error, 500) AS error,\n    toUInt32OrZero(extract(b.error, 'Code: ([0-9]+)')) AS error_code,\n    toString(b.start_time) AS start_time,\n    if(b.end_time > toDateTime64(0, 6), toString(b.end_time), '') AS end_time,\n    b.num_files AS num_files,\n    b.total_size AS total_size,\n    b.num_entries AS num_entries,\n    b.uncompressed_size AS uncompressed_size,\n    b.compressed_size AS compressed_size,\n    b.files_read AS files_read,\n    b.bytes_read AS bytes_read,\n    b.ProfileEvents['BackupEntriesCollectorMicroseconds'] AS collect_entries_us,\n    b.ProfileEvents['BackupPreparingFileInfosMicroseconds'] AS prepare_file_infos_us,\n    b.ProfileEvents['BackupWriteMetadataMicroseconds'] AS write_metadata_us,\n    b.ProfileEvents['BackupReadRemoteBytesToCalculateChecksums'] AS checksum_remote_read_bytes,\n    b.ProfileEvents['ReadBufferFromS3Bytes'] AS s3_read_bytes,\n    b.ProfileEvents['WriteBufferFromS3Bytes'] AS s3_written_bytes,\n    b.ProfileEvents['S3CopyObject'] + b.ProfileEvents['S3UploadPartCopy'] AS s3_native_copies\nFROM system.backups AS b\nORDER BY start_time DESC\nLIMIT 1000"
             },
             {
               "file": "queries.onprem/24.8.1.0/system.backups.sql",
               "applies_from": "24.8.1.0",
-              "sha256": "4e2ab205d96be0eb6f882c600843fdf53d629cff3d4650c3fd037b02ce99d64b",
+              "sha256": "269967a74cc5f9dae36aa59faa152290b89a405304dc916ee9f2c7b44ec85545",
               "tier": "essential",
               "tables": [
                 "system.backups"
@@ -1227,7 +1227,7 @@
                 {
                   "name": "base_backup_name",
                   "expr": "b.base_backup_name",
-                  "class": "metadata"
+                  "class": "identifier"
                 },
                 {
                   "name": "query_id",
@@ -1242,11 +1242,11 @@
                 {
                   "name": "error",
                   "expr": "leftUTF8(b.error, 500)",
-                  "class": "metadata"
+                  "class": "free_text"
                 },
                 {
                   "name": "error_code",
-                  "expr": "if(position(b.error, 'Code: ') > 0, toUInt32OrZero(splitByNonAlpha(substring(b.error, position(b.error, 'Code: ') + 6))[1]), 0)",
+                  "expr": "toUInt32OrZero(extract(b.error, 'Code: ([0-9]+)'))",
                   "class": "metadata"
                 },
                 {
@@ -1330,7 +1330,7 @@
                   "class": "metadata"
                 }
               ],
-              "sql": "-- tier: essential\n-- Backups and restores this server ran since it started: system.backups is an\n-- in-memory list (lost on restart), latest status only, one row per operation.\n-- For a running BACKUP, total_size / num_files are what has been written so\n-- far; for a RESTORE they are the backup's full size, and files_read /\n-- bytes_read its progress. ProfileEvents names the phase that took the time:\n-- collecting entries, preparing file infos (checksums), writing metadata.\n-- No settings / engine_settings (26.7+): they can carry the destination's\n-- credentials. No root file: base_backup_name and ProfileEvents arrived in\n-- 23.12, the floor of this collector; query_id from 24.8.\nSELECT\n    b.id AS id,\n    b.name AS name,\n    b.base_backup_name AS base_backup_name,\n    b.query_id AS query_id,\n    toString(b.status) AS status,\n    leftUTF8(b.error, 500) AS error,\n    if(position(b.error, 'Code: ') > 0,\n       toUInt32OrZero(splitByNonAlpha(substring(b.error, position(b.error, 'Code: ') + 6))[1]), 0) AS error_code,\n    toString(b.start_time) AS start_time,\n    if(b.end_time > toDateTime64(0, 6), toString(b.end_time), '') AS end_time,\n    b.num_files AS num_files,\n    b.total_size AS total_size,\n    b.num_entries AS num_entries,\n    b.uncompressed_size AS uncompressed_size,\n    b.compressed_size AS compressed_size,\n    b.files_read AS files_read,\n    b.bytes_read AS bytes_read,\n    b.ProfileEvents['BackupEntriesCollectorMicroseconds'] AS collect_entries_us,\n    b.ProfileEvents['BackupPreparingFileInfosMicroseconds'] AS prepare_file_infos_us,\n    b.ProfileEvents['BackupWriteMetadataMicroseconds'] AS write_metadata_us,\n    b.ProfileEvents['BackupReadRemoteBytesToCalculateChecksums'] AS checksum_remote_read_bytes,\n    b.ProfileEvents['ReadBufferFromS3Bytes'] AS s3_read_bytes,\n    b.ProfileEvents['WriteBufferFromS3Bytes'] AS s3_written_bytes,\n    b.ProfileEvents['S3CopyObject'] + b.ProfileEvents['S3UploadPartCopy'] AS s3_native_copies\nFROM system.backups AS b\nORDER BY start_time DESC\nLIMIT 1000"
+              "sql": "-- tier: essential\n-- Backups and restores this server ran since it started: system.backups is an\n-- in-memory list (lost on restart), latest status only, one row per operation.\n-- For a running BACKUP, total_size / num_files are what has been written so\n-- far; for a RESTORE they are the backup's full size, and files_read /\n-- bytes_read its progress. ProfileEvents names the phase that took the time:\n-- collecting entries, preparing file infos (checksums), writing metadata.\n-- No settings / engine_settings (26.7+): they can carry the destination's\n-- credentials. No root file: base_backup_name and ProfileEvents arrived in\n-- 23.12, the floor of this collector; query_id from 24.8.\nSELECT\n    b.id AS id,\n    b.name AS name,\n    b.base_backup_name AS base_backup_name,\n    b.query_id AS query_id,\n    toString(b.status) AS status,\n    leftUTF8(b.error, 500) AS error,\n    toUInt32OrZero(extract(b.error, 'Code: ([0-9]+)')) AS error_code,\n    toString(b.start_time) AS start_time,\n    if(b.end_time > toDateTime64(0, 6), toString(b.end_time), '') AS end_time,\n    b.num_files AS num_files,\n    b.total_size AS total_size,\n    b.num_entries AS num_entries,\n    b.uncompressed_size AS uncompressed_size,\n    b.compressed_size AS compressed_size,\n    b.files_read AS files_read,\n    b.bytes_read AS bytes_read,\n    b.ProfileEvents['BackupEntriesCollectorMicroseconds'] AS collect_entries_us,\n    b.ProfileEvents['BackupPreparingFileInfosMicroseconds'] AS prepare_file_infos_us,\n    b.ProfileEvents['BackupWriteMetadataMicroseconds'] AS write_metadata_us,\n    b.ProfileEvents['BackupReadRemoteBytesToCalculateChecksums'] AS checksum_remote_read_bytes,\n    b.ProfileEvents['ReadBufferFromS3Bytes'] AS s3_read_bytes,\n    b.ProfileEvents['WriteBufferFromS3Bytes'] AS s3_written_bytes,\n    b.ProfileEvents['S3CopyObject'] + b.ProfileEvents['S3UploadPartCopy'] AS s3_native_copies\nFROM system.backups AS b\nORDER BY start_time DESC\nLIMIT 1000"
             }
           ]
         },
@@ -6112,7 +6112,7 @@
               "file": "queries.cloud/23.12.1.0/system.backup_log_30_days.sql",
               "applies_from": "23.12.1.0",
               "applies_before": "24.8.1.0",
-              "sha256": "a4b839157d0ef6024c8530d97e92b886dfd989d064fceb71cf182474288ec64d",
+              "sha256": "bd4e820b2a15d77d19dfa6694a3a4697b64ad36f691e0e673951c4f998de4d7a",
               "tier": "essential",
               "tables": [
                 "system.* matching '^backup_log'"
@@ -6134,7 +6134,7 @@
                 {
                   "name": "base_backup_name",
                   "expr": "any(base_backup_name)",
-                  "class": "metadata"
+                  "class": "identifier"
                 },
                 {
                   "name": "operation",
@@ -6149,7 +6149,7 @@
                 {
                   "name": "error",
                   "expr": "argMax(error, ts)",
-                  "class": "metadata"
+                  "class": "free_text"
                 },
                 {
                   "name": "error_code",
@@ -6212,12 +6212,12 @@
                   "class": "metadata"
                 }
               ],
-              "sql": "-- tier: essential\n-- essential-lookback: 10d\n-- One row per backup / restore operation over the window, from backup_log\n-- (persistent, unlike system.backups). Each operation logs a start row\n-- (CREATING_BACKUP / RESTORING, end_time = 1970-01-01, counters 0) and a\n-- terminal one; final_status is the latest, the duration counts terminal\n-- operations only (a start row alone would give about -56 years). An\n-- operation whose final_status is still a start status was killed (restart,\n-- crash, pod drain) or is running — system.backups says which.\n-- merge(system, '^backup_log'): servers rotate the table to backup_log_N on\n-- schema changes, and history lives there too. The table stays tiny (two\n-- rows per operation), so an essential run keeps 10 days, not 1: a daily\n-- schedule needs more than one run to judge. No root file: backup_log arrived\n-- around 23.9 and this collector's floor is 23.12; query_id is added on the 24.8 rung.\nSELECT\n    hostname,\n    id,\n    any(name) AS name,\n    any(base_backup_name) AS base_backup_name,\n    if(countIf(status IN ('RESTORING', 'RESTORED', 'RESTORE_FAILED', 'RESTORE_CANCELLED')) > 0, 'restore', 'backup') AS operation,\n    argMax(status, ts) AS final_status,\n    argMax(error, ts) AS error,\n    argMax(error_code, ts) AS error_code,\n    count() AS log_rows,\n    toString(min(started)) AS start_time,\n    if(max(ended) > toDateTime64(0, 6), toString(max(ended)), '') AS end_time,\n    if(max(ended) > toDateTime64(0, 6), dateDiff('millisecond', min(started), max(ended)), NULL) AS duration_ms,\n    argMax(num_files, ts) AS num_files,\n    argMax(total_size, ts) AS total_size,\n    argMax(num_entries, ts) AS num_entries,\n    argMax(uncompressed_size, ts) AS uncompressed_size,\n    argMax(compressed_size, ts) AS compressed_size,\n    argMax(files_read, ts) AS files_read,\n    argMax(bytes_read, ts) AS bytes_read\nFROM\n(\n    SELECT\n        bl.hostname AS hostname,\n        bl.id AS id,\n        bl.name AS name,\n        bl.base_backup_name AS base_backup_name,\n        toString(bl.status) AS status,\n        bl.event_time_microseconds AS ts,\n        leftUTF8(bl.error, 500) AS error,\n        if(position(bl.error, 'Code: ') > 0,\n       toUInt32OrZero(splitByNonAlpha(substring(bl.error, position(bl.error, 'Code: ') + 6))[1]), 0) AS error_code,\n        bl.start_time AS started,\n        bl.end_time AS ended,\n        bl.num_files AS num_files,\n        bl.total_size AS total_size,\n        bl.num_entries AS num_entries,\n        bl.uncompressed_size AS uncompressed_size,\n        bl.compressed_size AS compressed_size,\n        bl.files_read AS files_read,\n        bl.bytes_read AS bytes_read\n    FROM clusterAllReplicas(default, merge(system, '^backup_log')) AS bl\n    WHERE bl.event_date >= toDate(now() - INTERVAL 30 DAY) AND bl.event_time_microseconds <= now()\n)\nGROUP BY hostname, id\nORDER BY start_time DESC\nLIMIT 2000"
+              "sql": "-- tier: essential\n-- essential-lookback: 10d\n-- One row per backup / restore operation over the window, from backup_log\n-- (persistent, unlike system.backups). Each operation logs a start row\n-- (CREATING_BACKUP / RESTORING, end_time = 1970-01-01, counters 0) and a\n-- terminal one; final_status is the latest, the duration counts terminal\n-- operations only (a start row alone would give about -56 years). An\n-- operation whose final_status is still a start status was killed (restart,\n-- crash, pod drain) or is running — system.backups says which.\n-- merge(system, '^backup_log'): servers rotate the table to backup_log_N on\n-- schema changes, and history lives there too. The table stays tiny (two\n-- rows per operation), so an essential run keeps 10 days, not 1: a daily\n-- schedule needs more than one run to judge. No root file: backup_log arrived\n-- around 23.9 and this collector's floor is 23.12; query_id is added on the 24.8 rung.\nSELECT\n    hostname,\n    id,\n    any(name) AS name,\n    any(base_backup_name) AS base_backup_name,\n    if(countIf(status IN ('RESTORING', 'RESTORED', 'RESTORE_FAILED', 'RESTORE_CANCELLED')) > 0, 'restore', 'backup') AS operation,\n    argMax(status, ts) AS final_status,\n    argMax(error, ts) AS error,\n    argMax(error_code, ts) AS error_code,\n    count() AS log_rows,\n    toString(min(started)) AS start_time,\n    if(max(ended) > toDateTime64(0, 6), toString(max(ended)), '') AS end_time,\n    if(max(ended) > toDateTime64(0, 6), dateDiff('millisecond', min(started), max(ended)), NULL) AS duration_ms,\n    argMax(num_files, ts) AS num_files,\n    argMax(total_size, ts) AS total_size,\n    argMax(num_entries, ts) AS num_entries,\n    argMax(uncompressed_size, ts) AS uncompressed_size,\n    argMax(compressed_size, ts) AS compressed_size,\n    argMax(files_read, ts) AS files_read,\n    argMax(bytes_read, ts) AS bytes_read\nFROM\n(\n    SELECT\n        bl.hostname AS hostname,\n        bl.id AS id,\n        bl.name AS name,\n        bl.base_backup_name AS base_backup_name,\n        toString(bl.status) AS status,\n        bl.event_time_microseconds AS ts,\n        leftUTF8(bl.error, 500) AS error,\n        toUInt32OrZero(extract(bl.error, 'Code: ([0-9]+)')) AS error_code,\n        bl.start_time AS started,\n        bl.end_time AS ended,\n        bl.num_files AS num_files,\n        bl.total_size AS total_size,\n        bl.num_entries AS num_entries,\n        bl.uncompressed_size AS uncompressed_size,\n        bl.compressed_size AS compressed_size,\n        bl.files_read AS files_read,\n        bl.bytes_read AS bytes_read\n    FROM clusterAllReplicas(default, merge(system, '^backup_log')) AS bl\n    WHERE bl.event_date >= toDate(now() - INTERVAL 30 DAY)\n      AND bl.event_time_microseconds >= now() - INTERVAL 30 DAY AND bl.event_time_microseconds <= now()\n)\nGROUP BY hostname, id\nORDER BY start_time DESC\nLIMIT 2000"
             },
             {
               "file": "queries.cloud/24.8.1.0/system.backup_log_30_days.sql",
               "applies_from": "24.8.1.0",
-              "sha256": "266f3995b2a7a1fe155dcc25df958c2c5f212ff14cf29ba54af384cf00cc579e",
+              "sha256": "89448193367f71349ecc02d9ac5c018fe16444a45e921239a1b35e7f08937d68",
               "tier": "essential",
               "tables": [
                 "system.* matching '^backup_log'"
@@ -6239,7 +6239,7 @@
                 {
                   "name": "base_backup_name",
                   "expr": "any(base_backup_name)",
-                  "class": "metadata"
+                  "class": "identifier"
                 },
                 {
                   "name": "query_id",
@@ -6259,7 +6259,7 @@
                 {
                   "name": "error",
                   "expr": "argMax(error, ts)",
-                  "class": "metadata"
+                  "class": "free_text"
                 },
                 {
                   "name": "error_code",
@@ -6322,7 +6322,7 @@
                   "class": "metadata"
                 }
               ],
-              "sql": "-- tier: essential\n-- essential-lookback: 10d\n-- One row per backup / restore operation over the window, from backup_log\n-- (persistent, unlike system.backups). Each operation logs a start row\n-- (CREATING_BACKUP / RESTORING, end_time = 1970-01-01, counters 0) and a\n-- terminal one; final_status is the latest, the duration counts terminal\n-- operations only (a start row alone would give about -56 years). An\n-- operation whose final_status is still a start status was killed (restart,\n-- crash, pod drain) or is running — system.backups says which.\n-- merge(system, '^backup_log'): servers rotate the table to backup_log_N on\n-- schema changes, and history lives there too. The table stays tiny (two\n-- rows per operation), so an essential run keeps 10 days, not 1: a daily\n-- schedule needs more than one run to judge. No root file: backup_log arrived\n-- around 23.9 and this collector's floor is 23.12; query_id and event_time from 24.8.\nSELECT\n    hostname,\n    id,\n    any(name) AS name,\n    any(base_backup_name) AS base_backup_name,\n    any(query_id) AS query_id,\n    if(countIf(status IN ('RESTORING', 'RESTORED', 'RESTORE_FAILED', 'RESTORE_CANCELLED')) > 0, 'restore', 'backup') AS operation,\n    argMax(status, ts) AS final_status,\n    argMax(error, ts) AS error,\n    argMax(error_code, ts) AS error_code,\n    count() AS log_rows,\n    toString(min(started)) AS start_time,\n    if(max(ended) > toDateTime64(0, 6), toString(max(ended)), '') AS end_time,\n    if(max(ended) > toDateTime64(0, 6), dateDiff('millisecond', min(started), max(ended)), NULL) AS duration_ms,\n    argMax(num_files, ts) AS num_files,\n    argMax(total_size, ts) AS total_size,\n    argMax(num_entries, ts) AS num_entries,\n    argMax(uncompressed_size, ts) AS uncompressed_size,\n    argMax(compressed_size, ts) AS compressed_size,\n    argMax(files_read, ts) AS files_read,\n    argMax(bytes_read, ts) AS bytes_read\nFROM\n(\n    SELECT\n        bl.hostname AS hostname,\n        bl.id AS id,\n        bl.name AS name,\n        bl.base_backup_name AS base_backup_name,\n        bl.query_id AS query_id,\n        toString(bl.status) AS status,\n        bl.event_time_microseconds AS ts,\n        leftUTF8(bl.error, 500) AS error,\n        if(position(bl.error, 'Code: ') > 0,\n       toUInt32OrZero(splitByNonAlpha(substring(bl.error, position(bl.error, 'Code: ') + 6))[1]), 0) AS error_code,\n        bl.start_time AS started,\n        bl.end_time AS ended,\n        bl.num_files AS num_files,\n        bl.total_size AS total_size,\n        bl.num_entries AS num_entries,\n        bl.uncompressed_size AS uncompressed_size,\n        bl.compressed_size AS compressed_size,\n        bl.files_read AS files_read,\n        bl.bytes_read AS bytes_read\n    FROM clusterAllReplicas(default, merge(system, '^backup_log')) AS bl\n    WHERE bl.event_date >= toDate(now() - INTERVAL 30 DAY) AND bl.event_time_microseconds <= now()\n)\nGROUP BY hostname, id\nORDER BY start_time DESC\nLIMIT 2000"
+              "sql": "-- tier: essential\n-- essential-lookback: 10d\n-- One row per backup / restore operation over the window, from backup_log\n-- (persistent, unlike system.backups). Each operation logs a start row\n-- (CREATING_BACKUP / RESTORING, end_time = 1970-01-01, counters 0) and a\n-- terminal one; final_status is the latest, the duration counts terminal\n-- operations only (a start row alone would give about -56 years). An\n-- operation whose final_status is still a start status was killed (restart,\n-- crash, pod drain) or is running — system.backups says which.\n-- merge(system, '^backup_log'): servers rotate the table to backup_log_N on\n-- schema changes, and history lives there too. The table stays tiny (two\n-- rows per operation), so an essential run keeps 10 days, not 1: a daily\n-- schedule needs more than one run to judge. No root file: backup_log arrived\n-- around 23.9 and this collector's floor is 23.12; query_id and event_time from 24.8.\nSELECT\n    hostname,\n    id,\n    any(name) AS name,\n    any(base_backup_name) AS base_backup_name,\n    any(query_id) AS query_id,\n    if(countIf(status IN ('RESTORING', 'RESTORED', 'RESTORE_FAILED', 'RESTORE_CANCELLED')) > 0, 'restore', 'backup') AS operation,\n    argMax(status, ts) AS final_status,\n    argMax(error, ts) AS error,\n    argMax(error_code, ts) AS error_code,\n    count() AS log_rows,\n    toString(min(started)) AS start_time,\n    if(max(ended) > toDateTime64(0, 6), toString(max(ended)), '') AS end_time,\n    if(max(ended) > toDateTime64(0, 6), dateDiff('millisecond', min(started), max(ended)), NULL) AS duration_ms,\n    argMax(num_files, ts) AS num_files,\n    argMax(total_size, ts) AS total_size,\n    argMax(num_entries, ts) AS num_entries,\n    argMax(uncompressed_size, ts) AS uncompressed_size,\n    argMax(compressed_size, ts) AS compressed_size,\n    argMax(files_read, ts) AS files_read,\n    argMax(bytes_read, ts) AS bytes_read\nFROM\n(\n    SELECT\n        bl.hostname AS hostname,\n        bl.id AS id,\n        bl.name AS name,\n        bl.base_backup_name AS base_backup_name,\n        bl.query_id AS query_id,\n        toString(bl.status) AS status,\n        bl.event_time_microseconds AS ts,\n        leftUTF8(bl.error, 500) AS error,\n        toUInt32OrZero(extract(bl.error, 'Code: ([0-9]+)')) AS error_code,\n        bl.start_time AS started,\n        bl.end_time AS ended,\n        bl.num_files AS num_files,\n        bl.total_size AS total_size,\n        bl.num_entries AS num_entries,\n        bl.uncompressed_size AS uncompressed_size,\n        bl.compressed_size AS compressed_size,\n        bl.files_read AS files_read,\n        bl.bytes_read AS bytes_read\n    FROM clusterAllReplicas(default, merge(system, '^backup_log')) AS bl\n    WHERE bl.event_date >= toDate(now() - INTERVAL 30 DAY)\n      AND bl.event_time_microseconds >= now() - INTERVAL 30 DAY AND bl.event_time_microseconds <= now()\n)\nGROUP BY hostname, id\nORDER BY start_time DESC\nLIMIT 2000"
             }
           ]
         },
@@ -6333,7 +6333,7 @@
               "file": "queries.cloud/23.12.1.0/system.backups.sql",
               "applies_from": "23.12.1.0",
               "applies_before": "24.8.1.0",
-              "sha256": "e10a58155f76323b3a11dde00375a9edce7cde91c40a39f58fdecac6cb22eee7",
+              "sha256": "759abcf3a337bad49b1254d4a33d1d53e095f277b9de1ca079c79c47a020cfc9",
               "tier": "essential",
               "tables": [
                 "system.backups"
@@ -6357,7 +6357,7 @@
                 {
                   "name": "base_backup_name",
                   "expr": "b.base_backup_name",
-                  "class": "metadata"
+                  "class": "identifier"
                 },
                 {
                   "name": "status",
@@ -6367,11 +6367,11 @@
                 {
                   "name": "error",
                   "expr": "leftUTF8(b.error, 500)",
-                  "class": "metadata"
+                  "class": "free_text"
                 },
                 {
                   "name": "error_code",
-                  "expr": "if(position(b.error, 'Code: ') > 0, toUInt32OrZero(splitByNonAlpha(substring(b.error, position(b.error, 'Code: ') + 6))[1]), 0)",
+                  "expr": "toUInt32OrZero(extract(b.error, 'Code: ([0-9]+)'))",
                   "class": "metadata"
                 },
                 {
@@ -6455,12 +6455,12 @@
                   "class": "metadata"
                 }
               ],
-              "sql": "-- tier: essential\n-- Backups and restores this server ran since it started: system.backups is an\n-- in-memory list (lost on restart), latest status only, one row per operation.\n-- For a running BACKUP, total_size / num_files are what has been written so\n-- far; for a RESTORE they are the backup's full size, and files_read /\n-- bytes_read its progress. ProfileEvents names the phase that took the time:\n-- collecting entries, preparing file infos (checksums), writing metadata.\n-- No settings / engine_settings (26.7+): they can carry the destination's\n-- credentials. No root file: base_backup_name and ProfileEvents arrived in\n-- 23.12, the floor of this collector; query_id is added on the 24.8 rung.\n-- Cloud: the list is per replica; read every one.\nSELECT\n    hostName() AS hostname,\n    b.id AS id,\n    b.name AS name,\n    b.base_backup_name AS base_backup_name,\n    toString(b.status) AS status,\n    leftUTF8(b.error, 500) AS error,\n    if(position(b.error, 'Code: ') > 0,\n       toUInt32OrZero(splitByNonAlpha(substring(b.error, position(b.error, 'Code: ') + 6))[1]), 0) AS error_code,\n    toString(b.start_time) AS start_time,\n    if(b.end_time > toDateTime64(0, 6), toString(b.end_time), '') AS end_time,\n    b.num_files AS num_files,\n    b.total_size AS total_size,\n    b.num_entries AS num_entries,\n    b.uncompressed_size AS uncompressed_size,\n    b.compressed_size AS compressed_size,\n    b.files_read AS files_read,\n    b.bytes_read AS bytes_read,\n    b.ProfileEvents['BackupEntriesCollectorMicroseconds'] AS collect_entries_us,\n    b.ProfileEvents['BackupPreparingFileInfosMicroseconds'] AS prepare_file_infos_us,\n    b.ProfileEvents['BackupWriteMetadataMicroseconds'] AS write_metadata_us,\n    b.ProfileEvents['BackupReadRemoteBytesToCalculateChecksums'] AS checksum_remote_read_bytes,\n    b.ProfileEvents['ReadBufferFromS3Bytes'] AS s3_read_bytes,\n    b.ProfileEvents['WriteBufferFromS3Bytes'] AS s3_written_bytes,\n    b.ProfileEvents['S3CopyObject'] + b.ProfileEvents['S3UploadPartCopy'] AS s3_native_copies\nFROM clusterAllReplicas(default, system.backups) AS b\nORDER BY start_time DESC\nLIMIT 1000"
+              "sql": "-- tier: essential\n-- Backups and restores this server ran since it started: system.backups is an\n-- in-memory list (lost on restart), latest status only, one row per operation.\n-- For a running BACKUP, total_size / num_files are what has been written so\n-- far; for a RESTORE they are the backup's full size, and files_read /\n-- bytes_read its progress. ProfileEvents names the phase that took the time:\n-- collecting entries, preparing file infos (checksums), writing metadata.\n-- No settings / engine_settings (26.7+): they can carry the destination's\n-- credentials. No root file: base_backup_name and ProfileEvents arrived in\n-- 23.12, the floor of this collector; query_id is added on the 24.8 rung.\n-- Cloud: the list is per replica; read every one.\nSELECT\n    hostName() AS hostname,\n    b.id AS id,\n    b.name AS name,\n    b.base_backup_name AS base_backup_name,\n    toString(b.status) AS status,\n    leftUTF8(b.error, 500) AS error,\n    toUInt32OrZero(extract(b.error, 'Code: ([0-9]+)')) AS error_code,\n    toString(b.start_time) AS start_time,\n    if(b.end_time > toDateTime64(0, 6), toString(b.end_time), '') AS end_time,\n    b.num_files AS num_files,\n    b.total_size AS total_size,\n    b.num_entries AS num_entries,\n    b.uncompressed_size AS uncompressed_size,\n    b.compressed_size AS compressed_size,\n    b.files_read AS files_read,\n    b.bytes_read AS bytes_read,\n    b.ProfileEvents['BackupEntriesCollectorMicroseconds'] AS collect_entries_us,\n    b.ProfileEvents['BackupPreparingFileInfosMicroseconds'] AS prepare_file_infos_us,\n    b.ProfileEvents['BackupWriteMetadataMicroseconds'] AS write_metadata_us,\n    b.ProfileEvents['BackupReadRemoteBytesToCalculateChecksums'] AS checksum_remote_read_bytes,\n    b.ProfileEvents['ReadBufferFromS3Bytes'] AS s3_read_bytes,\n    b.ProfileEvents['WriteBufferFromS3Bytes'] AS s3_written_bytes,\n    b.ProfileEvents['S3CopyObject'] + b.ProfileEvents['S3UploadPartCopy'] AS s3_native_copies\nFROM clusterAllReplicas(default, system.backups) AS b\nORDER BY start_time DESC\nLIMIT 1000"
             },
             {
               "file": "queries.cloud/24.8.1.0/system.backups.sql",
               "applies_from": "24.8.1.0",
-              "sha256": "3885f9ccdd6ca122ef5c2bdd6a24ca746fb37a814288e2231e1afd4cd629d4ed",
+              "sha256": "17dd212b7ec4f570b5539682d1529a80430cbfa4ea1662db6451d7aa084f6fe9",
               "tier": "essential",
               "tables": [
                 "system.backups"
@@ -6484,7 +6484,7 @@
                 {
                   "name": "base_backup_name",
                   "expr": "b.base_backup_name",
-                  "class": "metadata"
+                  "class": "identifier"
                 },
                 {
                   "name": "query_id",
@@ -6499,11 +6499,11 @@
                 {
                   "name": "error",
                   "expr": "leftUTF8(b.error, 500)",
-                  "class": "metadata"
+                  "class": "free_text"
                 },
                 {
                   "name": "error_code",
-                  "expr": "if(position(b.error, 'Code: ') > 0, toUInt32OrZero(splitByNonAlpha(substring(b.error, position(b.error, 'Code: ') + 6))[1]), 0)",
+                  "expr": "toUInt32OrZero(extract(b.error, 'Code: ([0-9]+)'))",
                   "class": "metadata"
                 },
                 {
@@ -6587,7 +6587,7 @@
                   "class": "metadata"
                 }
               ],
-              "sql": "-- tier: essential\n-- Backups and restores this server ran since it started: system.backups is an\n-- in-memory list (lost on restart), latest status only, one row per operation.\n-- For a running BACKUP, total_size / num_files are what has been written so\n-- far; for a RESTORE they are the backup's full size, and files_read /\n-- bytes_read its progress. ProfileEvents names the phase that took the time:\n-- collecting entries, preparing file infos (checksums), writing metadata.\n-- No settings / engine_settings (26.7+): they can carry the destination's\n-- credentials. No root file: base_backup_name and ProfileEvents arrived in\n-- 23.12, the floor of this collector; query_id from 24.8.\n-- Cloud: the list is per replica; read every one.\nSELECT\n    hostName() AS hostname,\n    b.id AS id,\n    b.name AS name,\n    b.base_backup_name AS base_backup_name,\n    b.query_id AS query_id,\n    toString(b.status) AS status,\n    leftUTF8(b.error, 500) AS error,\n    if(position(b.error, 'Code: ') > 0,\n       toUInt32OrZero(splitByNonAlpha(substring(b.error, position(b.error, 'Code: ') + 6))[1]), 0) AS error_code,\n    toString(b.start_time) AS start_time,\n    if(b.end_time > toDateTime64(0, 6), toString(b.end_time), '') AS end_time,\n    b.num_files AS num_files,\n    b.total_size AS total_size,\n    b.num_entries AS num_entries,\n    b.uncompressed_size AS uncompressed_size,\n    b.compressed_size AS compressed_size,\n    b.files_read AS files_read,\n    b.bytes_read AS bytes_read,\n    b.ProfileEvents['BackupEntriesCollectorMicroseconds'] AS collect_entries_us,\n    b.ProfileEvents['BackupPreparingFileInfosMicroseconds'] AS prepare_file_infos_us,\n    b.ProfileEvents['BackupWriteMetadataMicroseconds'] AS write_metadata_us,\n    b.ProfileEvents['BackupReadRemoteBytesToCalculateChecksums'] AS checksum_remote_read_bytes,\n    b.ProfileEvents['ReadBufferFromS3Bytes'] AS s3_read_bytes,\n    b.ProfileEvents['WriteBufferFromS3Bytes'] AS s3_written_bytes,\n    b.ProfileEvents['S3CopyObject'] + b.ProfileEvents['S3UploadPartCopy'] AS s3_native_copies\nFROM clusterAllReplicas(default, system.backups) AS b\nORDER BY start_time DESC\nLIMIT 1000"
+              "sql": "-- tier: essential\n-- Backups and restores this server ran since it started: system.backups is an\n-- in-memory list (lost on restart), latest status only, one row per operation.\n-- For a running BACKUP, total_size / num_files are what has been written so\n-- far; for a RESTORE they are the backup's full size, and files_read /\n-- bytes_read its progress. ProfileEvents names the phase that took the time:\n-- collecting entries, preparing file infos (checksums), writing metadata.\n-- No settings / engine_settings (26.7+): they can carry the destination's\n-- credentials. No root file: base_backup_name and ProfileEvents arrived in\n-- 23.12, the floor of this collector; query_id from 24.8.\n-- Cloud: the list is per replica; read every one.\nSELECT\n    hostName() AS hostname,\n    b.id AS id,\n    b.name AS name,\n    b.base_backup_name AS base_backup_name,\n    b.query_id AS query_id,\n    toString(b.status) AS status,\n    leftUTF8(b.error, 500) AS error,\n    toUInt32OrZero(extract(b.error, 'Code: ([0-9]+)')) AS error_code,\n    toString(b.start_time) AS start_time,\n    if(b.end_time > toDateTime64(0, 6), toString(b.end_time), '') AS end_time,\n    b.num_files AS num_files,\n    b.total_size AS total_size,\n    b.num_entries AS num_entries,\n    b.uncompressed_size AS uncompressed_size,\n    b.compressed_size AS compressed_size,\n    b.files_read AS files_read,\n    b.bytes_read AS bytes_read,\n    b.ProfileEvents['BackupEntriesCollectorMicroseconds'] AS collect_entries_us,\n    b.ProfileEvents['BackupPreparingFileInfosMicroseconds'] AS prepare_file_infos_us,\n    b.ProfileEvents['BackupWriteMetadataMicroseconds'] AS write_metadata_us,\n    b.ProfileEvents['BackupReadRemoteBytesToCalculateChecksums'] AS checksum_remote_read_bytes,\n    b.ProfileEvents['ReadBufferFromS3Bytes'] AS s3_read_bytes,\n    b.ProfileEvents['WriteBufferFromS3Bytes'] AS s3_written_bytes,\n    b.ProfileEvents['S3CopyObject'] + b.ProfileEvents['S3UploadPartCopy'] AS s3_native_copies\nFROM clusterAllReplicas(default, system.backups) AS b\nORDER BY start_time DESC\nLIMIT 1000"
             }
           ]
         },
@@ -11307,7 +11307,7 @@
               "file": "queries.gov/23.12.1.0/system.backup_log_30_days.sql",
               "applies_from": "23.12.1.0",
               "applies_before": "24.8.1.0",
-              "sha256": "ef040bde99f0ababcf793a9c0556e22801bf7577d8288d7c1a7321ad9a740632",
+              "sha256": "77b5ae4fc0f39bdba71de4af9ce294b0605b949b0f6073d353b65e6e44f23189",
               "tier": "essential",
               "tables": [
                 "system.* matching '^backup_log'"
@@ -11407,12 +11407,12 @@
                   "class": "metadata"
                 }
               ],
-              "sql": "-- tier: essential\n-- essential-lookback: 10d\n-- One row per backup / restore operation over the window, from backup_log\n-- (persistent, unlike system.backups). Each operation logs a start row\n-- (CREATING_BACKUP / RESTORING, end_time = 1970-01-01, counters 0) and a\n-- terminal one; final_status is the latest, the duration counts terminal\n-- operations only (a start row alone would give about -56 years). An\n-- operation whose final_status is still a start status was killed (restart,\n-- crash, pod drain) or is running — system.backups says which.\n-- merge(system, '^backup_log'): servers rotate the table to backup_log_N on\n-- schema changes, and history lives there too. The table stays tiny (two\n-- rows per operation), so an essential run keeps 10 days, not 1: a daily\n-- schedule needs more than one run to judge. No root file: backup_log arrived\n-- around 23.9 and this collector's floor is 23.12; query_id is added on the 24.8 rung.\n-- Gov: host, destination, base backup and query id hashed; the error text is\n-- not collected, its code is.\nSELECT\n    hostname,\n    id,\n    any(name) AS name,\n    any(base_backup_name) AS base_backup_name,\n    if(countIf(status IN ('RESTORING', 'RESTORED', 'RESTORE_FAILED', 'RESTORE_CANCELLED')) > 0, 'restore', 'backup') AS operation,\n    argMax(status, ts) AS final_status,\n    argMax(has_error, ts) AS has_error,\n    argMax(error_code, ts) AS error_code,\n    count() AS log_rows,\n    toString(min(started)) AS start_time,\n    if(max(ended) > toDateTime64(0, 6), toString(max(ended)), '') AS end_time,\n    if(max(ended) > toDateTime64(0, 6), dateDiff('millisecond', min(started), max(ended)), NULL) AS duration_ms,\n    argMax(num_files, ts) AS num_files,\n    argMax(total_size, ts) AS total_size,\n    argMax(num_entries, ts) AS num_entries,\n    argMax(uncompressed_size, ts) AS uncompressed_size,\n    argMax(compressed_size, ts) AS compressed_size,\n    argMax(files_read, ts) AS files_read,\n    argMax(bytes_read, ts) AS bytes_read\nFROM\n(\n    SELECT\n        hex(SHA256(concat(bl.hostname, '%salt%'))) AS hostname,\n        bl.id AS id,\n        hex(SHA256(concat(bl.name, '%salt%'))) AS name,\n        if(bl.base_backup_name = '', '', hex(SHA256(concat(bl.base_backup_name, '%salt%')))) AS base_backup_name,\n        toString(bl.status) AS status,\n        bl.event_time_microseconds AS ts,\n        bl.error != '' AS has_error,\n        if(position(bl.error, 'Code: ') > 0,\n       toUInt32OrZero(splitByNonAlpha(substring(bl.error, position(bl.error, 'Code: ') + 6))[1]), 0) AS error_code,\n        bl.start_time AS started,\n        bl.end_time AS ended,\n        bl.num_files AS num_files,\n        bl.total_size AS total_size,\n        bl.num_entries AS num_entries,\n        bl.uncompressed_size AS uncompressed_size,\n        bl.compressed_size AS compressed_size,\n        bl.files_read AS files_read,\n        bl.bytes_read AS bytes_read\n    FROM merge(system, '^backup_log') AS bl\n    WHERE bl.event_date >= toDate(now() - INTERVAL 30 DAY) AND bl.event_time_microseconds <= now()\n)\nGROUP BY hostname, id\nORDER BY start_time DESC\nLIMIT 2000"
+              "sql": "-- tier: essential\n-- essential-lookback: 10d\n-- One row per backup / restore operation over the window, from backup_log\n-- (persistent, unlike system.backups). Each operation logs a start row\n-- (CREATING_BACKUP / RESTORING, end_time = 1970-01-01, counters 0) and a\n-- terminal one; final_status is the latest, the duration counts terminal\n-- operations only (a start row alone would give about -56 years). An\n-- operation whose final_status is still a start status was killed (restart,\n-- crash, pod drain) or is running — system.backups says which.\n-- merge(system, '^backup_log'): servers rotate the table to backup_log_N on\n-- schema changes, and history lives there too. The table stays tiny (two\n-- rows per operation), so an essential run keeps 10 days, not 1: a daily\n-- schedule needs more than one run to judge. No root file: backup_log arrived\n-- around 23.9 and this collector's floor is 23.12; query_id is added on the 24.8 rung.\n-- Gov: host, destination, base backup and query id hashed; the error text is\n-- not collected, its code is.\nSELECT\n    hostname,\n    id,\n    any(name) AS name,\n    any(base_backup_name) AS base_backup_name,\n    if(countIf(status IN ('RESTORING', 'RESTORED', 'RESTORE_FAILED', 'RESTORE_CANCELLED')) > 0, 'restore', 'backup') AS operation,\n    argMax(status, ts) AS final_status,\n    argMax(has_error, ts) AS has_error,\n    argMax(error_code, ts) AS error_code,\n    count() AS log_rows,\n    toString(min(started)) AS start_time,\n    if(max(ended) > toDateTime64(0, 6), toString(max(ended)), '') AS end_time,\n    if(max(ended) > toDateTime64(0, 6), dateDiff('millisecond', min(started), max(ended)), NULL) AS duration_ms,\n    argMax(num_files, ts) AS num_files,\n    argMax(total_size, ts) AS total_size,\n    argMax(num_entries, ts) AS num_entries,\n    argMax(uncompressed_size, ts) AS uncompressed_size,\n    argMax(compressed_size, ts) AS compressed_size,\n    argMax(files_read, ts) AS files_read,\n    argMax(bytes_read, ts) AS bytes_read\nFROM\n(\n    SELECT\n        hex(SHA256(concat(bl.hostname, '%salt%'))) AS hostname,\n        bl.id AS id,\n        hex(SHA256(concat(bl.name, '%salt%'))) AS name,\n        if(bl.base_backup_name = '', '', hex(SHA256(concat(bl.base_backup_name, '%salt%')))) AS base_backup_name,\n        toString(bl.status) AS status,\n        bl.event_time_microseconds AS ts,\n        bl.error != '' AS has_error,\n        toUInt32OrZero(extract(bl.error, 'Code: ([0-9]+)')) AS error_code,\n        bl.start_time AS started,\n        bl.end_time AS ended,\n        bl.num_files AS num_files,\n        bl.total_size AS total_size,\n        bl.num_entries AS num_entries,\n        bl.uncompressed_size AS uncompressed_size,\n        bl.compressed_size AS compressed_size,\n        bl.files_read AS files_read,\n        bl.bytes_read AS bytes_read\n    FROM merge(system, '^backup_log') AS bl\n    WHERE bl.event_date >= toDate(now() - INTERVAL 30 DAY)\n      AND bl.event_time_microseconds >= now() - INTERVAL 30 DAY AND bl.event_time_microseconds <= now()\n)\nGROUP BY hostname, id\nORDER BY start_time DESC\nLIMIT 2000"
             },
             {
               "file": "queries.gov/24.8.1.0/system.backup_log_30_days.sql",
               "applies_from": "24.8.1.0",
-              "sha256": "4286eec789f412b9093d954f1e524c8034ccbcea476a500b0518d2c818bbc6be",
+              "sha256": "eacea83573596642e5aaa0d3f7323b0027abbfef4aa7bd72b7d3337188ae99cc",
               "tier": "essential",
               "tables": [
                 "system.* matching '^backup_log'"
@@ -11517,7 +11517,7 @@
                   "class": "metadata"
                 }
               ],
-              "sql": "-- tier: essential\n-- essential-lookback: 10d\n-- One row per backup / restore operation over the window, from backup_log\n-- (persistent, unlike system.backups). Each operation logs a start row\n-- (CREATING_BACKUP / RESTORING, end_time = 1970-01-01, counters 0) and a\n-- terminal one; final_status is the latest, the duration counts terminal\n-- operations only (a start row alone would give about -56 years). An\n-- operation whose final_status is still a start status was killed (restart,\n-- crash, pod drain) or is running — system.backups says which.\n-- merge(system, '^backup_log'): servers rotate the table to backup_log_N on\n-- schema changes, and history lives there too. The table stays tiny (two\n-- rows per operation), so an essential run keeps 10 days, not 1: a daily\n-- schedule needs more than one run to judge. No root file: backup_log arrived\n-- around 23.9 and this collector's floor is 23.12; query_id and event_time from 24.8.\n-- Gov: host, destination, base backup and query id hashed; the error text is\n-- not collected, its code is.\nSELECT\n    hostname,\n    id,\n    any(name) AS name,\n    any(base_backup_name) AS base_backup_name,\n    any(query_id) AS query_id,\n    if(countIf(status IN ('RESTORING', 'RESTORED', 'RESTORE_FAILED', 'RESTORE_CANCELLED')) > 0, 'restore', 'backup') AS operation,\n    argMax(status, ts) AS final_status,\n    argMax(has_error, ts) AS has_error,\n    argMax(error_code, ts) AS error_code,\n    count() AS log_rows,\n    toString(min(started)) AS start_time,\n    if(max(ended) > toDateTime64(0, 6), toString(max(ended)), '') AS end_time,\n    if(max(ended) > toDateTime64(0, 6), dateDiff('millisecond', min(started), max(ended)), NULL) AS duration_ms,\n    argMax(num_files, ts) AS num_files,\n    argMax(total_size, ts) AS total_size,\n    argMax(num_entries, ts) AS num_entries,\n    argMax(uncompressed_size, ts) AS uncompressed_size,\n    argMax(compressed_size, ts) AS compressed_size,\n    argMax(files_read, ts) AS files_read,\n    argMax(bytes_read, ts) AS bytes_read\nFROM\n(\n    SELECT\n        hex(SHA256(concat(bl.hostname, '%salt%'))) AS hostname,\n        bl.id AS id,\n        hex(SHA256(concat(bl.name, '%salt%'))) AS name,\n        if(bl.base_backup_name = '', '', hex(SHA256(concat(bl.base_backup_name, '%salt%')))) AS base_backup_name,\n        if(bl.query_id = '', '', hex(SHA256(concat(bl.query_id, '%salt%')))) AS query_id,\n        toString(bl.status) AS status,\n        bl.event_time_microseconds AS ts,\n        bl.error != '' AS has_error,\n        if(position(bl.error, 'Code: ') > 0,\n       toUInt32OrZero(splitByNonAlpha(substring(bl.error, position(bl.error, 'Code: ') + 6))[1]), 0) AS error_code,\n        bl.start_time AS started,\n        bl.end_time AS ended,\n        bl.num_files AS num_files,\n        bl.total_size AS total_size,\n        bl.num_entries AS num_entries,\n        bl.uncompressed_size AS uncompressed_size,\n        bl.compressed_size AS compressed_size,\n        bl.files_read AS files_read,\n        bl.bytes_read AS bytes_read\n    FROM merge(system, '^backup_log') AS bl\n    WHERE bl.event_date >= toDate(now() - INTERVAL 30 DAY) AND bl.event_time_microseconds <= now()\n)\nGROUP BY hostname, id\nORDER BY start_time DESC\nLIMIT 2000"
+              "sql": "-- tier: essential\n-- essential-lookback: 10d\n-- One row per backup / restore operation over the window, from backup_log\n-- (persistent, unlike system.backups). Each operation logs a start row\n-- (CREATING_BACKUP / RESTORING, end_time = 1970-01-01, counters 0) and a\n-- terminal one; final_status is the latest, the duration counts terminal\n-- operations only (a start row alone would give about -56 years). An\n-- operation whose final_status is still a start status was killed (restart,\n-- crash, pod drain) or is running — system.backups says which.\n-- merge(system, '^backup_log'): servers rotate the table to backup_log_N on\n-- schema changes, and history lives there too. The table stays tiny (two\n-- rows per operation), so an essential run keeps 10 days, not 1: a daily\n-- schedule needs more than one run to judge. No root file: backup_log arrived\n-- around 23.9 and this collector's floor is 23.12; query_id and event_time from 24.8.\n-- Gov: host, destination, base backup and query id hashed; the error text is\n-- not collected, its code is.\nSELECT\n    hostname,\n    id,\n    any(name) AS name,\n    any(base_backup_name) AS base_backup_name,\n    any(query_id) AS query_id,\n    if(countIf(status IN ('RESTORING', 'RESTORED', 'RESTORE_FAILED', 'RESTORE_CANCELLED')) > 0, 'restore', 'backup') AS operation,\n    argMax(status, ts) AS final_status,\n    argMax(has_error, ts) AS has_error,\n    argMax(error_code, ts) AS error_code,\n    count() AS log_rows,\n    toString(min(started)) AS start_time,\n    if(max(ended) > toDateTime64(0, 6), toString(max(ended)), '') AS end_time,\n    if(max(ended) > toDateTime64(0, 6), dateDiff('millisecond', min(started), max(ended)), NULL) AS duration_ms,\n    argMax(num_files, ts) AS num_files,\n    argMax(total_size, ts) AS total_size,\n    argMax(num_entries, ts) AS num_entries,\n    argMax(uncompressed_size, ts) AS uncompressed_size,\n    argMax(compressed_size, ts) AS compressed_size,\n    argMax(files_read, ts) AS files_read,\n    argMax(bytes_read, ts) AS bytes_read\nFROM\n(\n    SELECT\n        hex(SHA256(concat(bl.hostname, '%salt%'))) AS hostname,\n        bl.id AS id,\n        hex(SHA256(concat(bl.name, '%salt%'))) AS name,\n        if(bl.base_backup_name = '', '', hex(SHA256(concat(bl.base_backup_name, '%salt%')))) AS base_backup_name,\n        if(bl.query_id = '', '', hex(SHA256(concat(bl.query_id, '%salt%')))) AS query_id,\n        toString(bl.status) AS status,\n        bl.event_time_microseconds AS ts,\n        bl.error != '' AS has_error,\n        toUInt32OrZero(extract(bl.error, 'Code: ([0-9]+)')) AS error_code,\n        bl.start_time AS started,\n        bl.end_time AS ended,\n        bl.num_files AS num_files,\n        bl.total_size AS total_size,\n        bl.num_entries AS num_entries,\n        bl.uncompressed_size AS uncompressed_size,\n        bl.compressed_size AS compressed_size,\n        bl.files_read AS files_read,\n        bl.bytes_read AS bytes_read\n    FROM merge(system, '^backup_log') AS bl\n    WHERE bl.event_date >= toDate(now() - INTERVAL 30 DAY)\n      AND bl.event_time_microseconds >= now() - INTERVAL 30 DAY AND bl.event_time_microseconds <= now()\n)\nGROUP BY hostname, id\nORDER BY start_time DESC\nLIMIT 2000"
             }
           ]
         },
@@ -11528,7 +11528,7 @@
               "file": "queries.gov/23.12.1.0/system.backups.sql",
               "applies_from": "23.12.1.0",
               "applies_before": "24.8.1.0",
-              "sha256": "3dbd57ac99278832b4b72a4694e2ce9f5c674cc433f66379d569bde1bc95bb48",
+              "sha256": "7cf9fb709b74a490400484338a51070ddbfd038b765ea7ee894575474b349274",
               "tier": "essential",
               "tables": [
                 "system.backups"
@@ -11561,7 +11561,7 @@
                 },
                 {
                   "name": "error_code",
-                  "expr": "if(position(b.error, 'Code: ') > 0, toUInt32OrZero(splitByNonAlpha(substring(b.error, position(b.error, 'Code: ') + 6))[1]), 0)",
+                  "expr": "toUInt32OrZero(extract(b.error, 'Code: ([0-9]+)'))",
                   "class": "metadata"
                 },
                 {
@@ -11645,12 +11645,12 @@
                   "class": "metadata"
                 }
               ],
-              "sql": "-- tier: essential\n-- Backups and restores this server ran since it started: system.backups is an\n-- in-memory list (lost on restart), latest status only, one row per operation.\n-- For a running BACKUP, total_size / num_files are what has been written so\n-- far; for a RESTORE they are the backup's full size, and files_read /\n-- bytes_read its progress. ProfileEvents names the phase that took the time:\n-- collecting entries, preparing file infos (checksums), writing metadata.\n-- No settings / engine_settings (26.7+): they can carry the destination's\n-- credentials. No root file: base_backup_name and ProfileEvents arrived in\n-- 23.12, the floor of this collector; query_id is added on the 24.8 rung.\n-- Gov: destination, base backup and query id hashed; the error text is not\n-- collected, its code is.\nSELECT\n    b.id AS id,\n    hex(SHA256(concat(b.name, '%salt%'))) AS name,\n    if(b.base_backup_name = '', '', hex(SHA256(concat(b.base_backup_name, '%salt%')))) AS base_backup_name,\n    toString(b.status) AS status,\n    b.error != '' AS has_error,\n    if(position(b.error, 'Code: ') > 0,\n       toUInt32OrZero(splitByNonAlpha(substring(b.error, position(b.error, 'Code: ') + 6))[1]), 0) AS error_code,\n    toString(b.start_time) AS start_time,\n    if(b.end_time > toDateTime64(0, 6), toString(b.end_time), '') AS end_time,\n    b.num_files AS num_files,\n    b.total_size AS total_size,\n    b.num_entries AS num_entries,\n    b.uncompressed_size AS uncompressed_size,\n    b.compressed_size AS compressed_size,\n    b.files_read AS files_read,\n    b.bytes_read AS bytes_read,\n    b.ProfileEvents['BackupEntriesCollectorMicroseconds'] AS collect_entries_us,\n    b.ProfileEvents['BackupPreparingFileInfosMicroseconds'] AS prepare_file_infos_us,\n    b.ProfileEvents['BackupWriteMetadataMicroseconds'] AS write_metadata_us,\n    b.ProfileEvents['BackupReadRemoteBytesToCalculateChecksums'] AS checksum_remote_read_bytes,\n    b.ProfileEvents['ReadBufferFromS3Bytes'] AS s3_read_bytes,\n    b.ProfileEvents['WriteBufferFromS3Bytes'] AS s3_written_bytes,\n    b.ProfileEvents['S3CopyObject'] + b.ProfileEvents['S3UploadPartCopy'] AS s3_native_copies\nFROM system.backups AS b\nORDER BY start_time DESC\nLIMIT 1000"
+              "sql": "-- tier: essential\n-- Backups and restores this server ran since it started: system.backups is an\n-- in-memory list (lost on restart), latest status only, one row per operation.\n-- For a running BACKUP, total_size / num_files are what has been written so\n-- far; for a RESTORE they are the backup's full size, and files_read /\n-- bytes_read its progress. ProfileEvents names the phase that took the time:\n-- collecting entries, preparing file infos (checksums), writing metadata.\n-- No settings / engine_settings (26.7+): they can carry the destination's\n-- credentials. No root file: base_backup_name and ProfileEvents arrived in\n-- 23.12, the floor of this collector; query_id is added on the 24.8 rung.\n-- Gov: destination, base backup and query id hashed; the error text is not\n-- collected, its code is.\nSELECT\n    b.id AS id,\n    hex(SHA256(concat(b.name, '%salt%'))) AS name,\n    if(b.base_backup_name = '', '', hex(SHA256(concat(b.base_backup_name, '%salt%')))) AS base_backup_name,\n    toString(b.status) AS status,\n    b.error != '' AS has_error,\n    toUInt32OrZero(extract(b.error, 'Code: ([0-9]+)')) AS error_code,\n    toString(b.start_time) AS start_time,\n    if(b.end_time > toDateTime64(0, 6), toString(b.end_time), '') AS end_time,\n    b.num_files AS num_files,\n    b.total_size AS total_size,\n    b.num_entries AS num_entries,\n    b.uncompressed_size AS uncompressed_size,\n    b.compressed_size AS compressed_size,\n    b.files_read AS files_read,\n    b.bytes_read AS bytes_read,\n    b.ProfileEvents['BackupEntriesCollectorMicroseconds'] AS collect_entries_us,\n    b.ProfileEvents['BackupPreparingFileInfosMicroseconds'] AS prepare_file_infos_us,\n    b.ProfileEvents['BackupWriteMetadataMicroseconds'] AS write_metadata_us,\n    b.ProfileEvents['BackupReadRemoteBytesToCalculateChecksums'] AS checksum_remote_read_bytes,\n    b.ProfileEvents['ReadBufferFromS3Bytes'] AS s3_read_bytes,\n    b.ProfileEvents['WriteBufferFromS3Bytes'] AS s3_written_bytes,\n    b.ProfileEvents['S3CopyObject'] + b.ProfileEvents['S3UploadPartCopy'] AS s3_native_copies\nFROM system.backups AS b\nORDER BY start_time DESC\nLIMIT 1000"
             },
             {
               "file": "queries.gov/24.8.1.0/system.backups.sql",
               "applies_from": "24.8.1.0",
-              "sha256": "0988e1f931341c61d6e4a449f16508e96d433b27a2a378a7a66c8946640945cf",
+              "sha256": "7e728a7e4b0e9c208e90feac017cce39ef0ff6e50a6b56308da9bc1051b412ee",
               "tier": "essential",
               "tables": [
                 "system.backups"
@@ -11688,7 +11688,7 @@
                 },
                 {
                   "name": "error_code",
-                  "expr": "if(position(b.error, 'Code: ') > 0, toUInt32OrZero(splitByNonAlpha(substring(b.error, position(b.error, 'Code: ') + 6))[1]), 0)",
+                  "expr": "toUInt32OrZero(extract(b.error, 'Code: ([0-9]+)'))",
                   "class": "metadata"
                 },
                 {
@@ -11772,7 +11772,7 @@
                   "class": "metadata"
                 }
               ],
-              "sql": "-- tier: essential\n-- Backups and restores this server ran since it started: system.backups is an\n-- in-memory list (lost on restart), latest status only, one row per operation.\n-- For a running BACKUP, total_size / num_files are what has been written so\n-- far; for a RESTORE they are the backup's full size, and files_read /\n-- bytes_read its progress. ProfileEvents names the phase that took the time:\n-- collecting entries, preparing file infos (checksums), writing metadata.\n-- No settings / engine_settings (26.7+): they can carry the destination's\n-- credentials. No root file: base_backup_name and ProfileEvents arrived in\n-- 23.12, the floor of this collector; query_id from 24.8.\n-- Gov: destination, base backup and query id hashed; the error text is not\n-- collected, its code is.\nSELECT\n    b.id AS id,\n    hex(SHA256(concat(b.name, '%salt%'))) AS name,\n    if(b.base_backup_name = '', '', hex(SHA256(concat(b.base_backup_name, '%salt%')))) AS base_backup_name,\n    if(b.query_id = '', '', hex(SHA256(concat(b.query_id, '%salt%')))) AS query_id,\n    toString(b.status) AS status,\n    b.error != '' AS has_error,\n    if(position(b.error, 'Code: ') > 0,\n       toUInt32OrZero(splitByNonAlpha(substring(b.error, position(b.error, 'Code: ') + 6))[1]), 0) AS error_code,\n    toString(b.start_time) AS start_time,\n    if(b.end_time > toDateTime64(0, 6), toString(b.end_time), '') AS end_time,\n    b.num_files AS num_files,\n    b.total_size AS total_size,\n    b.num_entries AS num_entries,\n    b.uncompressed_size AS uncompressed_size,\n    b.compressed_size AS compressed_size,\n    b.files_read AS files_read,\n    b.bytes_read AS bytes_read,\n    b.ProfileEvents['BackupEntriesCollectorMicroseconds'] AS collect_entries_us,\n    b.ProfileEvents['BackupPreparingFileInfosMicroseconds'] AS prepare_file_infos_us,\n    b.ProfileEvents['BackupWriteMetadataMicroseconds'] AS write_metadata_us,\n    b.ProfileEvents['BackupReadRemoteBytesToCalculateChecksums'] AS checksum_remote_read_bytes,\n    b.ProfileEvents['ReadBufferFromS3Bytes'] AS s3_read_bytes,\n    b.ProfileEvents['WriteBufferFromS3Bytes'] AS s3_written_bytes,\n    b.ProfileEvents['S3CopyObject'] + b.ProfileEvents['S3UploadPartCopy'] AS s3_native_copies\nFROM system.backups AS b\nORDER BY start_time DESC\nLIMIT 1000"
+              "sql": "-- tier: essential\n-- Backups and restores this server ran since it started: system.backups is an\n-- in-memory list (lost on restart), latest status only, one row per operation.\n-- For a running BACKUP, total_size / num_files are what has been written so\n-- far; for a RESTORE they are the backup's full size, and files_read /\n-- bytes_read its progress. ProfileEvents names the phase that took the time:\n-- collecting entries, preparing file infos (checksums), writing metadata.\n-- No settings / engine_settings (26.7+): they can carry the destination's\n-- credentials. No root file: base_backup_name and ProfileEvents arrived in\n-- 23.12, the floor of this collector; query_id from 24.8.\n-- Gov: destination, base backup and query id hashed; the error text is not\n-- collected, its code is.\nSELECT\n    b.id AS id,\n    hex(SHA256(concat(b.name, '%salt%'))) AS name,\n    if(b.base_backup_name = '', '', hex(SHA256(concat(b.base_backup_name, '%salt%')))) AS base_backup_name,\n    if(b.query_id = '', '', hex(SHA256(concat(b.query_id, '%salt%')))) AS query_id,\n    toString(b.status) AS status,\n    b.error != '' AS has_error,\n    toUInt32OrZero(extract(b.error, 'Code: ([0-9]+)')) AS error_code,\n    toString(b.start_time) AS start_time,\n    if(b.end_time > toDateTime64(0, 6), toString(b.end_time), '') AS end_time,\n    b.num_files AS num_files,\n    b.total_size AS total_size,\n    b.num_entries AS num_entries,\n    b.uncompressed_size AS uncompressed_size,\n    b.compressed_size AS compressed_size,\n    b.files_read AS files_read,\n    b.bytes_read AS bytes_read,\n    b.ProfileEvents['BackupEntriesCollectorMicroseconds'] AS collect_entries_us,\n    b.ProfileEvents['BackupPreparingFileInfosMicroseconds'] AS prepare_file_infos_us,\n    b.ProfileEvents['BackupWriteMetadataMicroseconds'] AS write_metadata_us,\n    b.ProfileEvents['BackupReadRemoteBytesToCalculateChecksums'] AS checksum_remote_read_bytes,\n    b.ProfileEvents['ReadBufferFromS3Bytes'] AS s3_read_bytes,\n    b.ProfileEvents['WriteBufferFromS3Bytes'] AS s3_written_bytes,\n    b.ProfileEvents['S3CopyObject'] + b.ProfileEvents['S3UploadPartCopy'] AS s3_native_copies\nFROM system.backups AS b\nORDER BY start_time DESC\nLIMIT 1000"
             }
           ]
         },
