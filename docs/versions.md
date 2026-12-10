@@ -36,6 +36,7 @@ The tool targets **ClickHouse 22.8 and newer** for on-prem servers. Root-level q
 
 | Feature | Added in | Gated at |
 |---|---|---|
+| `system.backups.base_backup_name`, `ProfileEvents`; `system.backup_log` | 23.12 (the floor of both backup collectors) | `queries.*/23.12.1.0/system.backups.sql`, `system.backup_log_30_days.sql` (no root files — older servers skip them); `query_id` (and `backup_log.event_time`) on the `24.8.1.0` rung. `settings` / `engine_settings` (26.7) are never selected: they can carry destination credentials |
 | `system.distribution_queue.last_exception_time` | 23.3 | `queries.{onprem,gov}/23.3.1.0/system.distribution_queue.sql`; `alerts/23.3.1.0/distribution_queue_backlog.yaml` (no root files — not collected and not applicable below 23.3; not on cloud) |
 | `CurrentMetric_DistributedBytesToInsert`, `BrokenDistributedBytesToInsert` (23.5), `ProfileEvent_DistributedAsyncInsertionFailures` (24.1) | 23.5 / 24.1 | `queries.{onprem,gov}/24.1.1.0/system.metric_log_7_days.sql`: the root query plus the Distributed columns, named (no pattern) — older servers keep the root file, without them |
 | `ARRAY JOIN` over a `Map` (`ProfileEvents`) | after 22.8 | roots use `mapKeys()`/`mapValues()` (all versions) |

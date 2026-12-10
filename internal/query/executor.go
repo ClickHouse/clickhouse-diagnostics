@@ -256,7 +256,20 @@ func (e *Executor) executeQuery(query internal.QueryFile, outputDir, timestamp s
 		}
 		return sqlText, nil
 	}
-	sqlText, err := build(e.lookback())
+	// An essential collection caps every default window; a collector that
+	// declares `-- essential-lookback: <d>` keeps that much instead.
+	lookback := e.lookback()
+	if lookback > 0 {
+		d, err := ParseEssentialLookback(string(queryContent))
+		if err != nil {
+			e.rec.Record(runlog.Entry{Stage: "collector", Name: query.Name, Source: query.DirName, Status: "failed", Rows: -1, Error: err.Error()})
+			return err
+		}
+		if d > lookback {
+			lookback = d
+		}
+	}
+	sqlText, err := build(lookback)
 	if err != nil {
 		e.rec.Record(runlog.Entry{Stage: "collector", Name: query.Name, Source: query.DirName, Status: "failed", Rows: -1, Error: err.Error()})
 		return err
