@@ -204,7 +204,7 @@ func (g *Generator) collectFromFiles() map[string]interface{} {
 	p["backups"] = backupsPanel(bl, bn)
 	p["backups_window"] = g.windowLabel("last 30 days")
 	if g.essential() && g.windowFrom.IsZero() && g.windowTo.IsZero() {
-		p["backups_window"] = "last 7 days (essential run)"
+		p["backups_window"] = "last 10 days (essential run)"
 	}
 
 	p["windows"] = map[string]string{"7d": g.windowLabel("last 7 days"), "3d": g.windowLabel("last 3 days")}
