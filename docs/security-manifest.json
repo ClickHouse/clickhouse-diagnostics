@@ -7,7 +7,7 @@
     "Only tables of the system database are queried; no customer table is ever selected.",
     "Some system tables describe customer data in free text (query text, exception messages, log lines, DDL). Those columns are listed per collector with class free_text; gov mode withholds or hashes them.",
     "Configuration files, host facts and server logs are read from the local filesystem of the machine the tool runs on, need OS read permission (not grants), and are collected by default only in onprem mode.",
-    "The tool makes no network connection other than to the ClickHouse HTTP(S) endpoint and, in onprem/gov, the Keeper members' client port. Nothing is uploaded: the bundle is written locally."
+    "The tool makes no network connection other than to the ClickHouse HTTP(S) endpoint and, in onprem/gov, the Keeper members' client port. The bundle is written locally and nothing is uploaded, unless an upload token from ClickHouse support is given (-upload, or the CLICKHOUSE_DIAG_UPLOAD environment variable): then the finished .tar.gz, and nothing else, is sent in one HTTPS POST to the Amazon S3 location the token names (an *.amazonaws.com endpoint; the token's signed policy fixes the key prefix, size limit and expiry). The local bundle is kept either way."
   ],
   "connection": {
     "transport": "HTTP or HTTPS POST of the SQL text to the ClickHouse HTTP interface (no native TCP protocol). One host, given by -host; the cluster subcommand reads system.clusters and runs the tool once per host.",
@@ -19,7 +19,8 @@
     "credential_sources": [
       "-user / -password flags (a password on the command line is visible to other local users; prefer the next two)",
       "CLICKHOUSE_PASSWORD environment variable",
-      "interactive prompt with echo off"
+      "interactive prompt with echo off",
+      "upload token (-upload <token> or @file, or CLICKHOUSE_DIAG_UPLOAD): a pre-signed S3 POST, not a ClickHouse credential; the cluster subcommand passes it to every run in the environment only"
     ],
     "tls": [
       "https verifies the server certificate against the system trust store",
@@ -17911,7 +17912,7 @@
       "path": "<output-dir>/clickhouse_diagnostic_<ts>.tar.gz",
       "mode": "0600",
       "in_archive": false,
-      "contents": "the bundle to send",
+      "contents": "the bundle to send; with an upload token, also uploaded as <token prefix>/clickhouse_diagnostic_<ts>_<6 hex>.tar.gz",
       "when": "unless -skip-archive or -dry-run"
     },
     {
@@ -18278,6 +18279,11 @@
       "name": "-to",
       "default": "",
       "usage": "End of the collection window (RFC3339 or YYYY-MM-DD; default: now). Also sets the query-analysis window"
+    },
+    {
+      "name": "-upload",
+      "default": "",
+      "usage": "Upload the bundle archive to the S3 location in this upload token from ClickHouse support, or @file to read the token from a file; CLICKHOUSE_DIAG_UPLOAD is read when the flag is not given. Off unless a token is given: nothing else is ever uploaded."
     },
     {
       "name": "-user",

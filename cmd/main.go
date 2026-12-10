@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"flag"
 	"fmt"
 	"os"
@@ -23,6 +24,7 @@ import (
 	"clickhouse-diagnostic/internal/manifest"
 	"clickhouse-diagnostic/internal/query"
 	"clickhouse-diagnostic/internal/runlog"
+	"clickhouse-diagnostic/internal/upload"
 	"clickhouse-diagnostic/internal/version"
 	"clickhouse-diagnostic/pkg"
 
@@ -88,6 +90,9 @@ func main() {
 			"client disconnect that leaves the server still executing. 0 disables both limits.")
 	collectFlag := flag.String("collect", "auto", "How much to collect: auto (default) probes the server's load first and collects only the essential, cheap tables — with 1-day windows, a 30 s per-query timeout and gentle query settings — when it is struggling (slow to answer, near max_concurrent_queries or its memory limit, high load, read-only replicas), and switches to essential mid-run if queries start timing out; essential forces that; full always collects everything")
 	timeBudgetFlag := flag.Duration("time-budget", 0, "Overall limit for the collectors; whatever has not run by then is skipped and listed in execution_log.txt. Default: none for a full collection, 3m for an essential one")
+	uploadFlag := flag.String("upload", "", "Upload the bundle archive to the S3 location in this upload token from ClickHouse support, "+
+		"or @file to read the token from a file; "+upload.EnvVar+" is read when the flag is not given. "+
+		"Off unless a token is given: nothing else is ever uploaded.")
 	dryRunFlag := flag.Bool("dry-run", false, "List every query the tool would execute (with the system tables each touches and an EXPLAIN ESTIMATE per SELECT) and exit. Does NOT write results or create an archive. EXPLAIN ESTIMATE is a read-only metadata query — it reports the rows/marks/parts the SELECT WOULD scan without reading any data.")
 
 	// `clickhouse-diagnostic manifest` writes the offline security manifest
@@ -197,6 +202,22 @@ func main() {
 	if err != nil {
 		fmt.Printf("Error: %v\n", err)
 		return
+	}
+
+	// The upload token is checked before anything is collected: an expired
+	// or mistyped one fails now, not after a long run.
+	uploadTok, uploadSrc, err := prepareUpload(*uploadFlag, skipArchive, dryRun, os.Getenv, time.Now())
+	if err != nil {
+		fmt.Printf("Error: %v\n", err)
+		os.Exit(1)
+	}
+	if uploadTok != nil {
+		verb := "will be uploaded"
+		if dryRun {
+			verb = "would be uploaded (dry run: nothing is sent)"
+		}
+		fmt.Printf("Upload: the bundle archive %s to %s (token from %s, valid until %s)\n",
+			verb, uploadTok.Destination(), uploadSrc, uploadTok.Expires.UTC().Format("2006-01-02 15:04 UTC"))
 	}
 
 	// --dry-run is read-only by definition — silence the side effects
@@ -1041,7 +1062,57 @@ func main() {
 			fmt.Printf("Error creating archive: %v\n", err)
 			os.Exit(1)
 		}
+		if uploadTok != nil {
+			if err := uploadArchive(uploadTok, filepath.Clean(finalOutputDir)+".tar.gz"); err != nil {
+				os.Exit(upload.ExitFailed)
+			}
+		}
 	}
+}
+
+// prepareUpload finds the upload token (-upload, @file or the environment)
+// and checks it: readable, an https S3 endpoint, valid long enough for a
+// run. nil without a token — no upload, exactly as before the flag existed.
+func prepareUpload(flagValue string, skipArchive, dryRun bool, getenv func(string) string, now time.Time) (*upload.Token, string, error) {
+	tok, src, err := upload.Resolve(flagValue, getenv)
+	if err != nil || tok == nil {
+		return nil, "", err
+	}
+	if skipArchive && !dryRun {
+		return nil, "", fmt.Errorf("%s: an upload token was given with -skip-archive — there would be no archive to upload", src)
+	}
+	if err := tok.Check(now); err != nil {
+		return nil, "", fmt.Errorf("%s: %v", src, err)
+	}
+	return tok, src, nil
+}
+
+// uploadArchive sends the archive. A failure keeps the local bundle and says
+// how to send it instead; the caller exits with upload.ExitFailed.
+func uploadArchive(tok *upload.Token, archive string) error {
+	name := upload.ObjectName(archive)
+	fmt.Printf("Uploading %s to %s%s ...\n", filepath.Base(archive), tok.Destination(), name)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
+	defer cancel()
+	res, err := (&upload.Uploader{}).File(ctx, tok, archive, name)
+	if err != nil {
+		fmt.Printf("Upload failed: %v\n", err)
+		fmt.Printf("The bundle is complete on disk: %s — attach it to the support case instead.\n", archive)
+		return err
+	}
+	fmt.Printf("Uploaded %s (%s) in %.1f s — ClickHouse support can now read it.\n", res.Key, humanBytes(res.Bytes), res.Duration.Seconds())
+	return nil
+}
+
+// humanBytes is a size in powers of 1024, for messages.
+func humanBytes(n int64) string {
+	f, units := float64(n), []string{"B", "KiB", "MiB", "GiB", "TiB"}
+	i := 0
+	for f >= 1024 && i < len(units)-1 {
+		f /= 1024
+		i++
+	}
+	return fmt.Sprintf("%.1f %s", f, units[i])
 }
 
 // passwordEnvVar is read when -password is not given, before prompting —

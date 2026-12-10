@@ -107,6 +107,15 @@ export CLICKHOUSE_PASSWORD='…'          # read when -password is absent; stays
 ./clickhouse-diagnostic -mode cloud -host <service>.<region>.aws.clickhouse.cloud -port 8443 -protocol https -user diag
 ./clickhouse-diagnostic -mode gov -host ch-01 -user diag -salt <YourPrivateSalt>    # names hashed; no dashboard
 
+# ── Send the bundle to ClickHouse support ───────────────────────────────────
+# Only when support has given you an upload token (chdiag-upload-v1:…). The
+# finished .tar.gz is uploaded to the S3 location in the token, and kept
+# locally as well; nothing is uploaded without a token. No AWS credentials needed.
+export CLICKHOUSE_DIAG_UPLOAD='chdiag-upload-v1:…'   # stays out of ps and shell history
+./clickhouse-diagnostic -mode onprem -host ch-01 -user diag
+./clickhouse-diagnostic -mode onprem -host ch-01 -user diag -upload @upload.token   # or read it from a file
+./clickhouse-diagnostic cluster -user diag -yes          # every host's bundle, with the token exported as above
+
 # ── Before and after ────────────────────────────────────────────────────────
 ./clickhouse-diagnostic -mode onprem -host ch-01 -user diag -dry-run    # list every SELECT and its EXPLAIN ESTIMATE; collect nothing
 ./clickhouse-diagnostic -mode onprem -host ch-01 -user diag -airgap     # a dashboard that opens without internet
@@ -191,10 +200,23 @@ Details: [docs/modes.md](docs/modes.md).
 | `-output-dir` | Where results go (default `./clickhouse_results`) |
 | `-salt` | Gov-mode hashing salt |
 | `-airgap` | A dashboard that opens without internet |
+| `-upload <token>\|@file` | Upload the bundle to the S3 location in an upload token from ClickHouse support (or set `CLICKHOUSE_DIAG_UPLOAD`); off without a token ([details](#sending-the-bundle-to-clickhouse-support)) |
 | `-skip-config`, `-skip-alerts`, `-skip-dashboard`, `-skip-archive` | Leave a step out |
 
 Every flag: `./clickhouse-diagnostic -help`, or [docs/running.md](docs/running.md#command-line-flags).
 </details>
+
+## Sending the bundle to ClickHouse support
+
+Attach the `.tar.gz` to the support case, or, when support has given you an **upload token**, let the tool upload it. The token (`chdiag-upload-v1:…`) is a pre-signed Amazon S3 upload for your case: it needs no AWS account or credentials on your side, and it allows one thing only — adding files under your case's prefix, up to a size limit, until it expires.
+
+- **Off by default.** Without `-upload` or `CLICKHOUSE_DIAG_UPLOAD`, nothing is uploaded.
+- **Checked before collecting.** A token that is unreadable, not for an `https://*.amazonaws.com` endpoint, expired or about to expire (under 30 minutes left) stops the run at once. The run prints where the bundle will go and until when the token is valid.
+- **What is sent:** the finished `.tar.gz` and nothing else, in one HTTPS POST (`HTTPS_PROXY` is honoured), as `clickhouse_diagnostic_<ts>_<6 hex>.tar.gz` so every run is a separate file. The local archive is always kept.
+- **If the upload fails** (expired, over the size limit, network), the run says why, keeps the bundle, and exits with status 3: attach the archive to the case instead.
+- **Prefer the environment variable or `@file`** to `-upload <token>`: a value on the command line is visible in `ps` and shell history.
+- **Cluster:** `cluster -upload …` (or the variable) uploads every host's bundle; the token reaches each run in the environment only. The summary shows `uploaded` or `not uploaded` per host.
+- `-dry-run` checks the token and prints the destination; it uploads nothing.
 
 ## Collection modes in detail
 
