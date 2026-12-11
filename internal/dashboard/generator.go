@@ -4631,7 +4631,7 @@ document.addEventListener('DOMContentLoaded',function(){
     parts.push(s.backups+' backup(s)', s.restores+' restore(s)');
     if(s.failed)parts.push(s.failed+' failed');
     if(s.killed)parts.push(s.killed+' killed (the log stops at its start and it is no longer running)');
-    if(s.unknown)parts.push(s.unknown+' unfinished in the log, state unknown (system.backups not collected: running or killed cannot be told)');
+    if(s.unknown)parts.push(s.unknown+' unfinished in the log, state unknown (the in-memory list of operations was not collected: running or killed cannot be told)');
     if(s.running)parts.push(s.running+' running now');
     document.getElementById('backups-summary').textContent=parts.join(' · ')+'.';
     const warn=themeVar('--status-warning')||C[2];
