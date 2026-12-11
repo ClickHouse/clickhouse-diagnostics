@@ -25,6 +25,7 @@ import (
 	"strings"
 	"time"
 
+	"clickhouse-diagnostic/internal/upload"
 	"clickhouse-diagnostic/pkg"
 )
 
@@ -60,7 +61,7 @@ var (
 var ownedFlags = map[string]bool{
 	"password": true, "host": true, "port": true, "protocol": true, "user": true, "mode": true,
 	"single-node": true, "output-dir": true, "host-info": true, "logs": true, "skip-config": true,
-	"skip-archive": true, "dry-run": true, "ca-cert": true, "insecure": true,
+	"skip-archive": true, "dry-run": true, "ca-cert": true, "insecure": true, "upload": true,
 }
 
 // validateExtra refuses pass-through arguments naming a flag the command
@@ -79,6 +80,9 @@ func validateExtra(extra []string) error {
 		}
 		if name == "password" {
 			return fmt.Errorf("-- -password cannot be passed through: set %s instead (the cluster command never puts the password on a command line)", PasswordEnvVar)
+		}
+		if name == "upload" {
+			return fmt.Errorf("-- -upload cannot be passed through: give -upload to the cluster command, which passes the token to every run in %s (never on a command line)", upload.EnvVar)
 		}
 		return fmt.Errorf("-- -%s cannot be passed through: the cluster command sets it for every host", name)
 	}
@@ -248,6 +252,7 @@ type Options struct {
 	LocalFiles                       bool     // this machine is the discovery node
 	CACert                           string   // -ca-cert, for every run
 	Insecure                         bool     // -insecure, for every run
+	Upload                           string   // upload token, to every run in the environment only
 }
 
 // tlsArgs are -ca-cert / -insecure for a per-host run.
@@ -532,10 +537,12 @@ func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	collectFrom := fs.String("collect-from", "here", "here | each-node")
 	mode := fs.String("mode", "onprem", "clickhouse-diagnostic -mode: onprem | gov (gov needs -- -salt <salt>)")
 	outputDir := fs.String("output-dir", "", "where the bundles go (default ./cluster_bundles_<timestamp>)")
-	timeout := fs.Duration("timeout", 30*time.Minute, "time allowed per host")
+	timeout := fs.Duration("timeout", 30*time.Minute, "time allowed per host, upload included (a bundle written but not uploaded in time is kept, reported not uploaded)")
 	yes := fs.Bool("yes", false, "run without asking for confirmation")
 	caCert := fs.String("ca-cert", "", "PEM file of the CA that signed the servers' certificates (https); passed to every run")
 	insecure := fs.Bool("insecure", false, "do not verify the servers' TLS certificates (https); passed to every run — prefer -ca-cert")
+	uploadFlag := fs.String("upload", "", "upload token from ClickHouse support (or @file): every host's bundle is uploaded to its S3 location; "+
+		upload.EnvVar+" is read when not given. Passed to every run in the environment, never on a command line")
 	if err := fs.Parse(argv); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -556,6 +563,16 @@ func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	if *protocol != "http" && *protocol != "https" {
 		fmt.Fprintf(stderr, "-protocol must be http or https\n")
+		return 2
+	}
+	// The upload token is checked before discovery: an expired one fails
+	// now, not after every host has been collected.
+	uploadTok, uploadSrc, err := upload.Resolve(*uploadFlag, os.Getenv)
+	if err == nil && uploadTok != nil {
+		err = uploadTok.Check(time.Now())
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, err)
 		return 2
 	}
 	if *port == "" {
@@ -640,7 +657,16 @@ func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			o.CACert = abs // the same file whatever directory a run starts in
 		}
 	}
+	if uploadTok != nil {
+		o.Upload = uploadTok.Raw()
+		fmt.Fprintf(stdout, "Upload: every host's bundle will be uploaded to %s (token from %s, valid until %s)\n\n",
+			uploadTok.Destination(), uploadSrc, uploadTok.Expires.UTC().Format("2006-01-02 15:04 UTC"))
+	}
 	if *collectFrom == "each-node" {
+		if uploadTok != nil {
+			fmt.Fprintf(stdout, "On each host, set the upload token first (in the environment, not on the command line);\n"+
+				"each run then uploads its bundle:\n\n  export %s='<the upload token from ClickHouse support>'\n\n", upload.EnvVar)
+		}
 		fmt.Fprintf(stdout, "Run this ON each host (with %s set, or it asks for the password),\n"+
 			"then send back the .tar.gz archive from ./clickhouse_results/<folder>/:\n\n", PasswordEnvVar)
 		if *mode == "gov" {
@@ -701,7 +727,7 @@ func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "%-22s %-11s %6s %9s  %s\n", "host", "status", "time", "size", "archive")
+	fmt.Fprintf(&sb, "%-22s %-12s %6s %9s  %s\n", "host", "status", "time", "size", "archive")
 	failed := 0
 	for _, r := range results {
 		size, where, note := "-", "see "+filepath.Join(Label(r.node), "run.log"), ""
@@ -712,10 +738,10 @@ func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				note = "  over the 200 MB portal limit"
 			}
 		}
-		if r.status != "ok" {
+		if r.status != "ok" && r.status != "uploaded" {
 			failed++
 		}
-		fmt.Fprintf(&sb, "%-22s %-11s %5.0fs %9s  %s%s\n", r.node.Host, r.status, r.elapsed.Seconds(), size, where, note)
+		fmt.Fprintf(&sb, "%-22s %-12s %5.0fs %9s  %s%s\n", r.node.Host, r.status, r.elapsed.Seconds(), size, where, note)
 	}
 	if err := os.WriteFile(filepath.Join(o.OutputDir, "summary.txt"), []byte(sb.String()), 0o644); err != nil {
 		fmt.Fprintf(stderr, "Warning: summary.txt not written: %v\n", err)
@@ -774,6 +800,9 @@ func runOne(bin string, n Node, o Options, timeout time.Duration, stdout io.Writ
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	cmd := exec.CommandContext(ctx, bin, HereArgs(n, o)...)
 	cmd.Stdout, cmd.Stderr = logFile, logFile // the environment, CLICKHOUSE_PASSWORD included, is inherited
+	if o.Upload != "" {
+		cmd.Env = append(os.Environ(), upload.EnvVar+"="+o.Upload)
+	}
 	runErr := cmd.Run()
 	cancel()
 	logFile.Close()
@@ -781,22 +810,38 @@ func runOne(bin string, n Node, o Options, timeout time.Duration, stdout io.Writ
 
 	// ok needs all three: the run exited 0, it left a new archive, and the
 	// archive reads to its end.
-	switch r.archive = newArchive(folder, before); {
-	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+	// With an upload token, exit status upload.ExitFailed is a complete
+	// bundle that did not reach S3: kept, reported "not uploaded".
+	var exitErr *exec.ExitError
+	notUploaded := o.Upload != "" && errors.As(runErr, &exitErr) && exitErr.ExitCode() == upload.ExitFailed
+	r.archive = newArchive(folder, before)
+	// -timeout covers the upload too: with a token, a run killed after its
+	// archive was written (and the archive reads to its end) is a complete
+	// bundle that did not reach S3, not a timed-out collection.
+	timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
+	if timedOut && o.Upload != "" && r.archive != "" && verifyArchive(r.archive) == nil {
+		timedOut, notUploaded = false, true
+	}
+	switch {
+	case timedOut:
 		r.status = "timed out"
-	case runErr != nil:
+	case runErr != nil && !notUploaded:
 		r.status = "failed"
 	case r.archive == "":
 		r.status = "no archive"
 	case verifyArchive(r.archive) != nil:
 		r.status = "bad archive"
+	case notUploaded:
+		r.status = "not uploaded"
+	case o.Upload != "":
+		r.status = "uploaded"
 	}
 	if r.archive != "" {
 		if fi, err := os.Stat(r.archive); err == nil {
 			r.size = fi.Size()
 		}
 	}
-	if r.status != "ok" {
+	if r.status != "ok" && r.status != "uploaded" && r.status != "not uploaded" {
 		r.archive = "" // not a bundle to send
 		fmt.Fprintf(stdout, "%s, %.0fs, see %s\n", r.status, r.elapsed.Seconds(), filepath.Join(Label(n), "run.log"))
 		return r
@@ -805,6 +850,9 @@ func runOne(bin string, n Node, o Options, timeout time.Duration, stdout io.Writ
 	if r.size > portalCapBytes {
 		note = ", over the 200 MB portal limit"
 	}
-	fmt.Fprintf(stdout, "ok, %.0fs, %s%s\n", r.elapsed.Seconds(), human(r.size), note)
+	if r.status == "not uploaded" {
+		note += fmt.Sprintf(" — not uploaded, see %s; send the archive instead", filepath.Join(Label(n), "run.log"))
+	}
+	fmt.Fprintf(stdout, "%s, %.0fs, %s%s\n", r.status, r.elapsed.Seconds(), human(r.size), note)
 	return r
 }

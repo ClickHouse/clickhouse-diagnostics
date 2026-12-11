@@ -2,6 +2,7 @@ package clustercollect
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -12,6 +13,9 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
+
+	"clickhouse-diagnostic/internal/upload"
 )
 
 // labRows is system.clusters as a 2-shard x 2-replica lab cluster reports it
@@ -294,7 +298,8 @@ func fakeBinary(t *testing.T, failHost string) string {
 
 // fakeBinaryWith takes a behaviour per host: "down" writes nothing,
 // "truncated" leaves a cut-off archive and exits 0, "exit3" writes a valid
-// archive and exits 3.
+// archive and exits 3, "hang" writes a valid archive and never exits (an
+// upload that outlasts -timeout).
 func fakeBinaryWith(t *testing.T, behaviour map[string]string) string {
 	t.Helper()
 	if runtime.GOOS == "windows" {
@@ -307,12 +312,12 @@ func fakeBinaryWith(t *testing.T, behaviour map[string]string) string {
 		}
 	}
 	script := `#!/bin/sh
-out=""; host=""
+out=""; host=""; all="$*"
 while [ $# -gt 0 ]; do
   case "$1" in -output-dir) out="$2"; shift;; -host) host="$2"; shift;; esac; shift
 done
 mkdir -p "$out"
-echo "host=$host env=${CLICKHOUSE_PASSWORD:-unset}" > "$out/seen.txt"
+echo "host=$host env=${CLICKHOUSE_PASSWORD:-unset} upload=${CLICKHOUSE_DIAG_UPLOAD:-unset} args=$all" > "$out/seen.txt"
 mode=ok
 case "$host" in
 ` + cases.String() + `esac
@@ -324,6 +329,7 @@ a="$out/$run.tar.gz"
 tar czf "$a" -C "$tmp" "$run"
 [ "$mode" = truncated ] && { head -c 200 "$a" > "$a.cut"; mv "$a.cut" "$a"; exit 0; }
 [ "$mode" = exit3 ] && exit 3
+[ "$mode" = hang ] && exec sleep 30
 exit 0
 `
 	p := filepath.Join(t.TempDir(), "clickhouse-diagnostic")
@@ -699,5 +705,101 @@ func TestMain_InsecureIsWarnedBeforeDiscovery(t *testing.T) {
 		strings.NewReader(""), &out, &errOut)
 	if !strings.Contains(errOut.String(), "apply to https only") || strings.Contains(errOut.String(), "Warning: -insecure") {
 		t.Errorf("http: %s", errOut.String())
+	}
+}
+
+// uploadToken is a valid upload token, as support hands it out.
+func uploadToken(t *testing.T, expires time.Time) string {
+	t.Helper()
+	b, _ := json.Marshal(map[string]interface{}{
+		"url":     "https://diag-acme.s3.eu-west-1.amazonaws.com/",
+		"fields":  map[string]string{"key": "acme/case-1/${filename}", "policy": "p", "x-amz-signature": "s"},
+		"expires": expires.Format(time.RFC3339),
+	})
+	return upload.Prefix + base64.RawURLEncoding.EncodeToString(b)
+}
+
+// -upload is given once to the cluster command: checked before discovery,
+// passed to every host's run in the environment only — never on a command
+// line, in the output or in summary.txt — and a host whose bundle was
+// written but not uploaded keeps its archive, reported "not uploaded".
+func TestMain_UploadReachesEveryRunThroughTheEnvironment(t *testing.T) {
+	host, port := fakeServer(t)
+	t.Setenv(PasswordEnvVar, "pw")
+	dir := chdirTemp(t)
+	prev := executable
+	bin := fakeBinaryWith(t, map[string]string{"ch-s2r1": "exit3"})
+	executable = func() (string, error) { return bin, nil }
+	t.Cleanup(func() { executable = prev })
+	tok := uploadToken(t, time.Now().Add(24*time.Hour))
+
+	var out, errOut bytes.Buffer
+	code := Main([]string{"-host", host, "-port", port, "-user", "diag", "-yes", "-output-dir", "bundles", "-upload", tok},
+		strings.NewReader(""), &out, &errOut)
+	if code != 1 {
+		t.Errorf("exit = %d, want 1 (one host not uploaded)\n%s%s", code, out.String(), errOut.String())
+	}
+	summary, _ := os.ReadFile(filepath.Join(dir, "bundles", "summary.txt"))
+	if strings.Count(string(summary), " uploaded ")-strings.Count(string(summary), "not uploaded ") != 3 {
+		t.Errorf("want 3 hosts uploaded:\n%s", summary)
+	}
+	for _, line := range strings.Split(string(summary), "\n") {
+		if strings.HasPrefix(line, "ch-s2r1 ") && (!strings.Contains(line, "not uploaded") || !strings.Contains(line, ".tar.gz")) {
+			t.Errorf("ch-s2r1: %q — want not uploaded, with its archive kept", line)
+		}
+	}
+	if !strings.Contains(out.String(), "s3://diag-acme/acme/case-1/") {
+		t.Errorf("the destination is not shown:\n%s", out.String())
+	}
+	seen, _ := os.ReadFile(filepath.Join(dir, "bundles", "s1r2_ch-s1r2", "seen.txt"))
+	if !strings.Contains(string(seen), "upload="+tok) || strings.Contains(string(seen), "args=") && strings.Contains(strings.SplitN(string(seen), "args=", 2)[1], "chdiag-upload") {
+		t.Errorf("the token did not arrive through the environment only: %s", seen)
+	}
+	if strings.Contains(out.String()+errOut.String()+string(summary), tok) {
+		t.Error("the token was printed")
+	}
+
+	// each-node: the commands name the variable, never the token.
+	out.Reset()
+	if code := Main([]string{"-host", host, "-port", port, "-user", "diag", "-collect-from", "each-node", "-upload", tok},
+		strings.NewReader(""), &out, &errOut); code != 0 || !strings.Contains(out.String(), "export "+upload.EnvVar+"=") || strings.Contains(out.String(), tok) {
+		t.Errorf("each-node: exit %d\n%s", code, out.String())
+	}
+}
+
+func TestMain_UploadTokenCheckedFirst(t *testing.T) {
+	t.Setenv(PasswordEnvVar, "pw")
+	var out, errOut bytes.Buffer
+	if code := Main([]string{"-user", "diag", "-upload", uploadToken(t, time.Now().Add(-time.Hour))}, strings.NewReader(""), &out, &errOut); code != 2 || !strings.Contains(errOut.String(), "expired") {
+		t.Errorf("expired token: exit %d, %q", code, errOut.String())
+	}
+	errOut.Reset()
+	if code := Main([]string{"-user", "diag", "--", "-upload", "x"}, strings.NewReader(""), &out, &errOut); code != 2 || !strings.Contains(errOut.String(), "-upload") {
+		t.Errorf("-- -upload: exit %d, %q", code, errOut.String())
+	}
+}
+
+// Review: -timeout covers the upload too. A run killed after its archive was
+// written is a complete bundle that was not uploaded — kept, not "timed out".
+func TestMain_UploadTimeoutKeepsTheArchive(t *testing.T) {
+	host, port := fakeServer(t)
+	t.Setenv(PasswordEnvVar, "pw")
+	dir := chdirTemp(t)
+	prev := executable
+	bin := fakeBinaryWith(t, map[string]string{"ch-s1r2": "hang"})
+	executable = func() (string, error) { return bin, nil }
+	t.Cleanup(func() { executable = prev })
+
+	var out, errOut bytes.Buffer
+	code := Main([]string{"-host", host, "-port", port, "-user", "diag", "-yes", "-output-dir", "bundles", "-timeout", "2s",
+		"-upload", uploadToken(t, time.Now().Add(24*time.Hour))}, strings.NewReader(""), &out, &errOut)
+	if code != 1 {
+		t.Errorf("exit = %d, want 1\n%s", code, out.String())
+	}
+	summary, _ := os.ReadFile(filepath.Join(dir, "bundles", "summary.txt"))
+	for _, line := range strings.Split(string(summary), "\n") {
+		if strings.HasPrefix(line, "ch-s1r2 ") && (!strings.Contains(line, "not uploaded") || !strings.Contains(line, ".tar.gz")) {
+			t.Errorf("ch-s1r2: %q — want not uploaded with its archive kept", line)
+		}
 	}
 }

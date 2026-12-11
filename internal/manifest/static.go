@@ -12,6 +12,7 @@ import (
 	"clickhouse-diagnostic/internal/keeper"
 	"clickhouse-diagnostic/internal/logfiles"
 	"clickhouse-diagnostic/internal/query"
+	"clickhouse-diagnostic/internal/upload"
 	"clickhouse-diagnostic/pkg"
 )
 
@@ -30,7 +31,10 @@ func scope() []string {
 		"Configuration files, host facts and server logs are read from the local filesystem of the machine the tool " +
 			"runs on, need OS read permission (not grants), and are collected by default only in onprem mode.",
 		"The tool makes no network connection other than to the ClickHouse HTTP(S) endpoint and, in onprem/gov, " +
-			"the Keeper members' client port. Nothing is uploaded: the bundle is written locally.",
+			"the Keeper members' client port. The bundle is written locally and nothing is uploaded, unless an upload token " +
+			"from ClickHouse support is given (-upload, or the " + upload.EnvVar + " environment variable): then the finished " +
+			".tar.gz, and nothing else, is sent in one HTTPS POST to the Amazon S3 location the token names (an *.amazonaws.com " +
+			"endpoint; the token's signed policy fixes the key prefix, size limit and expiry). The local bundle is kept either way.",
 	}
 }
 
@@ -59,6 +63,8 @@ func connection() Connection {
 			"-user / -password flags (a password on the command line is visible to other local users; prefer the next two)",
 			clustercollect.PasswordEnvVar + " environment variable",
 			"interactive prompt with echo off",
+			"upload token (-upload <token> or @file, or " + upload.EnvVar + "): a pre-signed S3 POST, not a ClickHouse credential; " +
+				"the cluster subcommand passes it to every run in the environment only",
 		},
 		TLS: []string{
 			"https verifies the server certificate against the system trust store",
@@ -276,7 +282,7 @@ func outputs() []Output {
 		{Path: run + "alerts_summary.json", Mode: "0600", InArchive: true, Contents: "rule outcomes and instance counts, never matched rows", When: "alerts ran and no dashboard was written (always in gov)"},
 		{Path: run + "dashboard.html, schema_graph.html", Mode: "0640", InArchive: true, Contents: "self-contained HTML views of the collected data (schema graph includes DDL)", When: "not gov, not -skip-dashboard"},
 		{Path: run + "execution_log.txt", Mode: "0600", InArchive: true, Contents: "per-collector status, timing and server error messages", When: "every run"},
-		{Path: "<output-dir>/clickhouse_diagnostic_<ts>.tar.gz", Mode: "0600", InArchive: false, Contents: "the bundle to send", When: "unless -skip-archive or -dry-run"},
+		{Path: "<output-dir>/clickhouse_diagnostic_<ts>.tar.gz", Mode: "0600", InArchive: false, Contents: "the bundle to send; with an upload token, also uploaded as <token prefix>/clickhouse_diagnostic_<ts>_<6 hex>.tar.gz", When: "unless -skip-archive or -dry-run"},
 		{Path: "<output-dir>/clickhouse_diagnostic_<ts>_gov_name_mapping.csv", Mode: "0600", InArchive: false,
 			Contents: "database/table name → hash mapping; stays with the customer", When: "gov"},
 		{Path: "cluster_bundles_<ts>/s<N>r<M>_<host>/run.log, summary.txt", Mode: "0600 / 0644", InArchive: false, Contents: "per-host run logs of the cluster subcommand", When: "cluster subcommand"},
