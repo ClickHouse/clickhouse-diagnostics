@@ -858,6 +858,25 @@ def _backup_cause(code, text, duration_s):
             605: "backup entry not found", 663: "benign (inconsistent metadata, retried)", 318: "backups.allowed_path / allowed_disk not configured"}.get(code, "")
 
 
+def _backup_log_absent_by_design(base: str) -> bool:
+    """execution_log.txt says backup_log has no history to read: skipped as
+    "no backup recorded", or failed with code 36 because merge() found no
+    backup_log table (bundles before v0.12)."""
+    xl = os.path.join(base, "execution_log.txt")
+    if not os.path.isfile(xl):
+        return False
+    with open(xl, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            if len(cells) < 10 or cells[1] != "collector" or not cells[2].startswith("system.backup_log"):
+                continue
+            if cells[4] == "skipped" and cells[8].startswith("no backup recorded"):
+                return True
+            if cells[4] == "failed" and "Code: 36" in cells[9] and "regular expression" in cells[9]:
+                return True
+    return False
+
+
 def backup_checks(base: str, add) -> None:
     """HC-12 (P-76, P-77): backups and restores from backup_log (one row per
     operation) and system.backups (in memory, the running ones)."""
@@ -879,6 +898,12 @@ def backup_checks(base: str, add) -> None:
     ver = (read_jsonl(first("system.version_*.jsonl", base)) or [{}])[0]
     collected = parse_dt(ver.get("collected_at"))
     has_log = bool(first("system.backup_log_30_days_*.jsonl", base))
+    # Without backup_log the in-memory list is not the history (after a
+    # restart it holds only what ran since): failures, staleness and timings
+    # are judged only when there is no history by design — the collector
+    # skipped the log as "no backup recorded", or (before v0.12) the log
+    # table did not exist yet (code 36 from merge()).
+    history = has_log or _backup_log_absent_by_design(base)
     ops = [dict(r) for r in ops]
     by_key = {(short(r.get("hostname")), r.get("id")): i for i, r in enumerate(ops)}
     by_id = {}
@@ -921,7 +946,7 @@ def backup_checks(base: str, add) -> None:
         return (f"{h}h{m}m{sec}s" if h else f"{m}m{sec}s")
 
     # HC-12.1 — failures in the 24 h before collection, named by cause.
-    if collected:
+    if collected and history:
         failed = [r for r in ops if r.get("final_status") in ("BACKUP_FAILED", "RESTORE_FAILED") and parse_dt(r.get("end_time"))
                   and 0 <= (collected - parse_dt(r.get("end_time"))).total_seconds() <= 86400]
         if failed:
@@ -983,7 +1008,7 @@ def backup_checks(base: str, add) -> None:
     backups = [r for r in ops if r.get("operation") == "backup"]
     ok = [r for r in backups if r.get("final_status") == "BACKUP_CREATED" and parse_dt(r.get("end_time"))]
     last = max((parse_dt(r.get("end_time")) for r in ok), default=None)
-    if backups and collected and (last is None or (collected - last).total_seconds() > 48 * 3600):
+    if history and backups and collected and (last is None or (collected - last).total_seconds() > 48 * 3600):
         since = f"since {last:%Y-%m-%d %H:%M:%S}" if last else "in the window"
         nfail = sum(1 for r in backups if r.get("final_status") == "BACKUP_FAILED" and (last is None or (parse_dt(r.get("end_time")) or last) > last))
         nrun = sum(1 for r in now_rows if r.get("status") == "CREATING_BACKUP")
@@ -992,7 +1017,7 @@ def backup_checks(base: str, add) -> None:
 
     # HC-12.4 — timings and sizes of the successful ones.
     durs = sorted(d for d in (dur(r) for r in ok) if d is not None and d >= 0)
-    if durs:
+    if durs and history:
         p50 = durs[(len(durs) - 1) // 2]
         rates = sorted((num(r.get("total_size")) or 0) / d for r, d in ((r, dur(r)) for r in ok) if d and d > 0)
         # total_size is the backup's logical size: server-side copies and

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -144,6 +145,27 @@ func TestInspectBundle_Backups(t *testing.T) {
 		t.Errorf("a 497 from merge() read as 'no backup_log yet':\n%s", out)
 	}
 
+	// Review (#84): without backup_log the in-memory list is not the
+	// history — after a restart it holds only what ran since. HC-12.1 /
+	// 12.3 / 12.4 are not judged, unless the log is absent because nothing
+	// was ever recorded.
+	snap := map[string][]map[string]any{"system.backups": {
+		{"id": "f", "name": "S3('bucket/f')", "status": "BACKUP_FAILED", "error_code": "499", "error": "Code: 499. Access Denied",
+			"start_time": "2026-10-29 09:00:00.000000", "end_time": "2026-10-29 09:00:05.000000"}}}
+	out = runPrepassWithEntries(t, snap,
+		runlog.Entry{Stage: "collector", Name: "system.backup_log_30_days.sql", Source: "24.8.1.0", Status: "failed", Rows: -1, Error: "Code: 159. Timeout exceeded"},
+		runlog.Entry{Stage: "collector", Name: "system.backups.sql", Source: "24.8.1.0", Status: "ok", Rows: 1})
+	if strings.Contains(out, "HC-12.1") || strings.Contains(out, "HC-12.3") || strings.Contains(out, "HC-12.4") {
+		t.Errorf("history judged without backup_log:\n%s", out)
+	}
+	out = runPrepassWithEntries(t, snap,
+		runlog.Entry{Stage: "collector", Name: "system.backup_log_30_days.sql", Source: "24.8.1.0", Status: "skipped", Rows: -1,
+			Extra: "no backup recorded: system.backup_log is absent or empty on this server"},
+		runlog.Entry{Stage: "collector", Name: "system.backups.sql", Source: "24.8.1.0", Status: "ok", Rows: 1})
+	if !strings.Contains(out, "1 backup/restore failure(s)") {
+		t.Errorf("no backup_log by design: the in-memory failure is lost:\n%s", out)
+	}
+
 	// No backup_log yet: merge() finds no table (code 36) — information,
 	// never a broken collector.
 	out = runPrepassWithLog(t, "system.backup_log_30_days.sql", "Code: 36. DB::Exception: Error while executing table function merge. Either there is no database, which matches regular expression `system`, or there are no tables in database `system`, which matches regular expression `^backup_log`. (BAD_ARGUMENTS)")
@@ -153,7 +175,7 @@ func TestInspectBundle_Backups(t *testing.T) {
 
 	// The collector looked at system.tables and skipped what had nothing to
 	// read: "no backups", never a gap in the evidence.
-	out = runPrepassWithEntries(t,
+	out = runPrepassWithEntries(t, nil,
 		runlog.Entry{Stage: "collector", Name: "system.backup_log_30_days.sql", Source: "24.8.1.0", Status: "skipped", Rows: -1,
 			Extra: "no backup recorded: system.backup_log is absent or empty on this server"},
 		runlog.Entry{Stage: "collector", Name: "system.backups.sql", Source: "24.8.1.0", Status: "ok", Rows: 0, Extra: "system.backups_20261029_120000.jsonl"})
@@ -161,7 +183,7 @@ func TestInspectBundle_Backups(t *testing.T) {
 		t.Errorf("a skipped backup_log is not read as 'no backups':\n%s", out)
 	}
 	// Cloud: a replica without backup_log — the history was not read.
-	out = runPrepassWithEntries(t, runlog.Entry{Stage: "collector", Name: "system.backup_log_30_days.sql", Source: "24.8.1.0", Status: "skipped", Rows: -1,
+	out = runPrepassWithEntries(t, nil, runlog.Entry{Stage: "collector", Name: "system.backup_log_30_days.sql", Source: "24.8.1.0", Status: "skipped", Rows: -1,
 		Extra: "1 of 3 replicas have no system.backup_log — merge() fails there, and with it the read across replicas; system.backups still shows what is running"})
 	if !strings.Contains(out, "backup history not collected") {
 		t.Errorf("a cloud replica without backup_log is not reported:\n%s", out)
@@ -172,12 +194,12 @@ func TestInspectBundle_Backups(t *testing.T) {
 // real recorder) shows one collector failed with errText.
 func runPrepassWithLog(t *testing.T, collector, errText string) string {
 	t.Helper()
-	return runPrepassWithEntries(t, runlog.Entry{Stage: "collector", Name: collector, Source: "24.8.1.0", Status: "failed", Rows: -1, Error: errText})
+	return runPrepassWithEntries(t, nil, runlog.Entry{Stage: "collector", Name: collector, Source: "24.8.1.0", Status: "failed", Rows: -1, Error: errText})
 }
 
-// runPrepassWithEntries builds a bundle whose execution_log.txt (written by
-// the real recorder) holds these entries.
-func runPrepassWithEntries(t *testing.T, entries ...runlog.Entry) string {
+// runPrepassWithEntries builds a bundle with these files whose
+// execution_log.txt (written by the real recorder) holds these entries.
+func runPrepassWithEntries(t *testing.T, files map[string][]map[string]any, entries ...runlog.Entry) string {
 	t.Helper()
 	py, err := exec.LookPath("python3")
 	if err != nil {
@@ -187,7 +209,16 @@ func runPrepassWithEntries(t *testing.T, entries ...runlog.Entry) string {
 	if err := os.MkdirAll(b, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	_ = os.WriteFile(filepath.Join(b, "system.version_20261029_120000.jsonl"), []byte(`{"version":"26.7.1.1"}`+"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(b, "system.version_20261029_120000.jsonl"), []byte(`{"version":"26.7.1.1","timezone":"UTC","collected_at":"2026-10-29 12:00:00"}`+"\n"), 0o644)
+	for name, rows := range files {
+		var sb strings.Builder
+		for _, r := range rows {
+			line, _ := json.Marshal(r)
+			sb.Write(line)
+			sb.WriteByte('\n')
+		}
+		_ = os.WriteFile(filepath.Join(b, name+"_20261029_120000.jsonl"), []byte(sb.String()), 0o644)
+	}
 	rec := runlog.New()
 	for _, e := range entries {
 		rec.Record(e)
