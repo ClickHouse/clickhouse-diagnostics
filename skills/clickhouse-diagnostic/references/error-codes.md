@@ -99,6 +99,16 @@ Where codes appear in the bundle: `system.errors` (`code`, cumulative `value` si
 | 574 | DISTRIBUTED_TOO_MANY_PENDING_BYTES | Async `Distributed` insert backlog exceeded `bytes_to_throw_insert`. | `system.distribution_queue` (`last_exception`, `data_files`, HC-3.26); `metric_log_7_days` `distributed_rejected_inserts` (24.1+) | P-69, P-44 |
 | 156 / 36 | DICTIONARIES_WAS_NOT_LOADED (+ source errors) | Dictionary failed to load: source unreachable, bad credentials, schema mismatch. | `system.dictionaries.status/last_exception` | HC-Dict |
 
+## Backups and restores
+
+| Code | Name | Meaning | Where in the bundle | Pattern |
+|---|---|---|---|---|
+| 598 | BACKUP_ALREADY_EXISTS | The destination already holds a backup, or a `.lock` was left by an earlier failure. | `system.backup_log_30_days` `error_code` | P-76 |
+| 605 | BACKUP_ENTRY_NOT_FOUND | A file the backup lists is missing from it (version-specific defects). | same | P-76 |
+| 608 | CANNOT_RESTORE_TABLE | The restore target is not empty, has a different definition, or a catalog sync timed out. | same | P-76 |
+| 663 | INCONSISTENT_METADATA_FOR_BACKUP | Metadata changed while the backup collected it; retried internally — benign alone. | same | P-76 |
+| 318 | INVALID_CONFIG_PARAMETER | `backups.allowed_path` / `allowed_disk` not configured for the destination. | same | P-76 |
+
 ## Network, files, OS
 
 | Code | Name | Usually means | Look at | Pattern |

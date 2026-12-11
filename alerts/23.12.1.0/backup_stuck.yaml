@@ -1,0 +1,79 @@
+# 23.12 rung only: its sources are collected from 23.12.
+name: backup_stuck
+title: "Backup or restore stuck, slow or killed"
+severity: warning
+description: |
+  A BACKUP or RESTORE running longer than its size allows: 10 hours for
+  1 TB or more, 4 hours below. A RESTORE knows its full size from the start;
+  a running BACKUP only what it has written so far, so it is judged by the
+  largest successful backup the same host made in the window. A backup with
+  no such history that has written less than 1 TB after 4 hours is reported
+  as slow (under ~70 MB/s), not stuck.
+
+  Also reported: operations whose log ends in CREATING_BACKUP / RESTORING
+  and that are no longer running — killed by a restart, a crash or a pod
+  drain. system.backups is in memory and lost on restart, so a killed
+  operation only shows in system.backup_log.
+tags:
+  - backups
+  - reliability
+
+check: go:backup_stuck
+source:
+  - system.backups
+  - system.backup_log_30_days
+query: |
+  SELECT * FROM (
+    SELECT
+      hostName() AS hostname, b.id AS id, b.name AS name, toString(b.status) AS status,
+      -- No size history here (that needs the collected log): a RESTORE knows
+      -- its full size, a BACKUP of 1 TB or more is past even the large limit;
+      -- a smaller running BACKUP may simply be large and early — slow.
+      if(b.status = 'RESTORING' OR b.total_size >= 1000000000000, 'stuck', 'slow') AS state,
+      toString(b.start_time) AS start_time,
+      formatReadableTimeDelta(dateDiff('second', b.start_time, now())) AS elapsed,
+      if(b.total_size >= 1000000000000, '10h', '4h') AS limit,
+      formatReadableSize(b.total_size) AS expected_size,
+      concat(formatReadableSize(b.bytes_read), ' / ', formatReadableSize(b.total_size)) AS progress
+    FROM {sys.backups} AS b
+    WHERE b.status IN ('CREATING_BACKUP', 'RESTORING')
+      AND b.start_time < now() - toIntervalHour(if(b.total_size >= 1000000000000, 10, 4))
+    UNION ALL
+    -- Killed: the log's latest status is still a start status and
+    -- system.backups, which a restart empties, does not know the operation.
+    -- An operation is its host (short name) and id: an ON CLUSTER backup has
+    -- one id on every replica.
+    SELECT
+      any(l.hostname) AS hostname, l.id AS id, any(l.name) AS name,
+      toString(argMax(l.status, l.event_time_microseconds)) AS status,
+      'killed' AS state, toString(min(l.start_time)) AS start_time,
+      '-' AS elapsed, '-' AS limit,
+      formatReadableSize(max(l.total_size)) AS expected_size,
+      concat(formatReadableSize(max(l.total_size)), ' written') AS progress
+    FROM {sys.backup_log} AS l
+    WHERE l.event_date >= today() - 30
+    GROUP BY splitByChar('.', l.hostname)[1], l.id
+    HAVING status IN ('CREATING_BACKUP', 'RESTORING')
+       AND (splitByChar('.', any(l.hostname))[1], l.id) NOT IN (
+         SELECT splitByChar('.', hostName())[1], k.id FROM {sys.backups} AS k)
+  )
+  ORDER BY start_time
+  LIMIT 50
+
+investigate:
+  - title: "Is it moving? Run twice, a few minutes apart"
+    query: |
+      SELECT id, status, files_read, num_files, formatReadableSize(bytes_read) AS read,
+             formatReadableSize(total_size) AS total, dateDiff('minute', start_time, now()) AS running_min
+      FROM {sys.backups}
+      WHERE status IN ('CREATING_BACKUP', 'RESTORING')
+  - title: "What the backup is doing now (phase times so far)"
+    query: |
+      SELECT id, ProfileEvents['BackupEntriesCollectorMicroseconds'] / 1e6 AS collecting_s,
+             ProfileEvents['BackupPreparingFileInfosMicroseconds'] / 1e6 AS file_infos_s,
+             formatReadableSize(ProfileEvents['WriteBufferFromS3Bytes']) AS s3_written,
+             ProfileEvents['S3CopyObject'] + ProfileEvents['S3UploadPartCopy'] AS native_copies
+      FROM {sys.backups}
+      WHERE status IN ('CREATING_BACKUP', 'RESTORING')
+
+message: "{status} {name} on {hostname}: {state} — started {start_time}, running {elapsed} (limit {limit} for {expected_size}); {progress}"

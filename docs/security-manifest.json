@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "tool": "clickhouse-diagnostic",
-  "inputs_sha256": "f3fe3eb0ff0303bbc983f5e230925388892312b439e3221d5e81d3e13d5fa6d3",
+  "inputs_sha256": "9f36ea7a731826c4d70e37c9c21036f8759166a9e783f1c06499056cca66a07f",
   "scope": [
     "Every statement sent to ClickHouse is a read-only SELECT (or EXPLAIN ESTIMATE in -dry-run), validated before sending (no ';', no DML/DDL keyword) and sent with readonly=1.",
     "Only tables of the system database are queried; no customer table is ever selected.",
@@ -18159,6 +18159,81 @@
         "system.detached_parts"
       ],
       "query": "SELECT\n  database,\n  table,\n  count()                                  AS detached_count,\n  formatReadableSize(sum(bytes_on_disk))   AS total_size,\n  groupArray(reason)                       AS reasons\nFROM {sys.detached_parts}\n-- system databases skipped before the per-table listing (see the collector)\nWHERE database NOT IN ('system', 'information_schema', 'INFORMATION_SCHEMA')\n  AND {detached_scope}\nGROUP BY database, table\nORDER BY sum(bytes_on_disk) DESC"
+    },
+    {
+      "name": "backup_failed",
+      "title": "Backup or restore failed",
+      "severity": "warning",
+      "file": "alerts/23.12.1.0/backup_failed.yaml",
+      "applies_from": "23.12.1.0",
+      "sha256": "2768523fe045751729bc2373a151e66a87ca7f9d8b11941eb6f0a3cfca70f2c0",
+      "modes": [
+        "cloud",
+        "onprem",
+        "gov"
+      ],
+      "check": "go:backup_failed",
+      "source": [
+        "system.backup_log_30_days"
+      ],
+      "sends_sql": "only with -output-format native or tsv; with the default jsonl the rule is evaluated in Go over the collected files named in source and sends nothing",
+      "tables": [
+        "system.backup_log"
+      ],
+      "investigate_tables": [
+        "system.backup_log",
+        "system.query_log"
+      ],
+      "query": "SELECT\n  bl.hostname AS hostname, bl.id AS id, bl.name AS name, toString(bl.status) AS status,\n  if(toString(bl.status) LIKE 'RESTORE%', 'restore', 'backup') AS operation,\n  toString(bl.start_time) AS start_time, toString(bl.end_time) AS end_time,\n  formatReadableTimeDelta(dateDiff('second', bl.start_time, bl.end_time)) AS duration,\n  toUInt32OrZero(extract(bl.error, 'Code: ([0-9]+)')) AS error_code,\n  substring(bl.error, 1, 300) AS error\nFROM {sys.backup_log} AS bl\nWHERE bl.status IN ('BACKUP_FAILED', 'RESTORE_FAILED')\n  AND bl.event_time_microseconds > now() - INTERVAL 1 DAY\nORDER BY bl.event_time_microseconds DESC\nLIMIT 50"
+    },
+    {
+      "name": "backup_stale",
+      "title": "No successful backup in 48 hours",
+      "severity": "warning",
+      "file": "alerts/23.12.1.0/backup_stale.yaml",
+      "applies_from": "23.12.1.0",
+      "sha256": "44b13e222aee904882e718f230aab82a173f784272b414c36d8d3de6d00ec5e1",
+      "modes": [
+        "cloud",
+        "onprem",
+        "gov"
+      ],
+      "check": "go:backup_stale",
+      "source": [
+        "system.backup_log_30_days"
+      ],
+      "sends_sql": "only with -output-format native or tsv; with the default jsonl the rule is evaluated in Go over the collected files named in source and sends nothing",
+      "tables": [
+        "system.backup_log"
+      ],
+      "query": "SELECT\n  if(countIf(bl.status = 'BACKUP_CREATED') = 0, 'none in the window',\n     toString(maxIf(bl.end_time, bl.status = 'BACKUP_CREATED'))) AS last_success,\n  argMaxIf(bl.name, bl.end_time, bl.status = 'BACKUP_CREATED') AS last_success_name,\n  if(countIf(bl.status = 'BACKUP_CREATED') = 0, '-',\n     formatReadableTimeDelta(dateDiff('second', maxIf(bl.end_time, bl.status = 'BACKUP_CREATED'), now()))) AS age,\n  uniqExactIf(bl.id, bl.status IN ('CREATING_BACKUP', 'BACKUP_CREATED', 'BACKUP_FAILED')) AS backups_in_window,\n  -- Failures after the last success; every failure when there is none\n  -- (maxIf is then 1970-01-01).\n  countIf(bl.status = 'BACKUP_FAILED' AND bl.end_time > (\n    SELECT maxIf(l.end_time, l.status = 'BACKUP_CREATED') FROM {sys.backup_log} AS l WHERE l.event_date >= today() - 30\n  )) AS failed_since\nFROM {sys.backup_log} AS bl\nWHERE bl.event_date >= today() - 30\nHAVING backups_in_window > 0\n   AND maxIf(bl.end_time, bl.status = 'BACKUP_CREATED') < now() - INTERVAL 48 HOUR"
+    },
+    {
+      "name": "backup_stuck",
+      "title": "Backup or restore stuck, slow or killed",
+      "severity": "warning",
+      "file": "alerts/23.12.1.0/backup_stuck.yaml",
+      "applies_from": "23.12.1.0",
+      "sha256": "676497faf7f7d8bca05b8bf4a6cb7ae0f68b5c73ea76f93d804b395e4a9a339f",
+      "modes": [
+        "cloud",
+        "onprem",
+        "gov"
+      ],
+      "check": "go:backup_stuck",
+      "source": [
+        "system.backups",
+        "system.backup_log_30_days"
+      ],
+      "sends_sql": "only with -output-format native or tsv; with the default jsonl the rule is evaluated in Go over the collected files named in source and sends nothing",
+      "tables": [
+        "system.backup_log",
+        "system.backups"
+      ],
+      "investigate_tables": [
+        "system.backups"
+      ],
+      "query": "SELECT * FROM (\n  SELECT\n    hostName() AS hostname, b.id AS id, b.name AS name, toString(b.status) AS status,\n    -- No size history here (that needs the collected log): a RESTORE knows\n    -- its full size, a BACKUP of 1 TB or more is past even the large limit;\n    -- a smaller running BACKUP may simply be large and early — slow.\n    if(b.status = 'RESTORING' OR b.total_size >= 1000000000000, 'stuck', 'slow') AS state,\n    toString(b.start_time) AS start_time,\n    formatReadableTimeDelta(dateDiff('second', b.start_time, now())) AS elapsed,\n    if(b.total_size >= 1000000000000, '10h', '4h') AS limit,\n    formatReadableSize(b.total_size) AS expected_size,\n    concat(formatReadableSize(b.bytes_read), ' / ', formatReadableSize(b.total_size)) AS progress\n  FROM {sys.backups} AS b\n  WHERE b.status IN ('CREATING_BACKUP', 'RESTORING')\n    AND b.start_time < now() - toIntervalHour(if(b.total_size >= 1000000000000, 10, 4))\n  UNION ALL\n  -- Killed: the log's latest status is still a start status and\n  -- system.backups, which a restart empties, does not know the operation.\n  -- An operation is its host (short name) and id: an ON CLUSTER backup has\n  -- one id on every replica.\n  SELECT\n    any(l.hostname) AS hostname, l.id AS id, any(l.name) AS name,\n    toString(argMax(l.status, l.event_time_microseconds)) AS status,\n    'killed' AS state, toString(min(l.start_time)) AS start_time,\n    '-' AS elapsed, '-' AS limit,\n    formatReadableSize(max(l.total_size)) AS expected_size,\n    concat(formatReadableSize(max(l.total_size)), ' written') AS progress\n  FROM {sys.backup_log} AS l\n  WHERE l.event_date >= today() - 30\n  GROUP BY splitByChar('.', l.hostname)[1], l.id\n  HAVING status IN ('CREATING_BACKUP', 'RESTORING')\n     AND (splitByChar('.', any(l.hostname))[1], l.id) NOT IN (\n       SELECT splitByChar('.', hostName())[1], k.id FROM {sys.backups} AS k)\n)\nORDER BY start_time\nLIMIT 50"
     },
     {
       "name": "distribution_queue_backlog",
