@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -28,7 +29,7 @@ func TestBackupsPanel(t *testing.T) {
 		{"id": "c", "name": "S3('b/c')", "status": "BACKUP_CREATED", "start_time": "2026-10-29 03:00:00.000000",
 			"end_time": "2026-10-29 03:30:00.000000", "total_size": "1100000000000"},
 	}
-	p := backupsPanel(log, now, "", "")
+	p := backupsPanel(log, now, true, "", "")
 	ops := p["operations"].(rows)
 	var order []string
 	for _, r := range ops {
@@ -51,7 +52,7 @@ func TestBackupsPanel(t *testing.T) {
 	if len(days) != 4 || days[0]["day"] != "2026-10-27" {
 		t.Fatalf("days: %v", days)
 	}
-	if got := backupsPanel(nil, nil, "", ""); len(got["operations"].(rows)) != 0 {
+	if got := backupsPanel(nil, nil, true, "", ""); len(got["operations"].(rows)) != 0 {
 		t.Fatalf("empty: %v", got)
 	}
 }
@@ -81,7 +82,7 @@ func TestBackupsPanel_StartRowsReplicasWindow(t *testing.T) {
 		{"hostname": "h2", "id": "new", "name": "S3('b/new')", "status": "BACKUP_CREATED",
 			"start_time": "2026-10-29 11:50:00.000000", "end_time": "2026-10-29 11:55:00.000000"},
 	}
-	p := backupsPanel(log, now, "2026-09-29 12:00:00", "")
+	p := backupsPanel(log, now, true, "2026-09-29 12:00:00", "")
 	got := map[string]string{}
 	for _, o := range p["operations"].(rows) {
 		got[o["hostname"].(string)+"|"+o["id"].(string)] = o["status"].(string)
@@ -147,7 +148,7 @@ func TestBackupsPanel_WindowIsTheCollectors(t *testing.T) {
 		{"hostname": "h1", "id": "late", "status": "BACKUP_CREATED", "start_time": "2026-10-28 03:00:00.000000", "end_time": "2026-10-28 03:10:00.000000"},
 		{"hostname": "h1", "id": "run", "status": "CREATING_BACKUP", "start_time": "2026-10-29 11:00:00.000000", "end_time": ""},
 	}
-	p := backupsPanel(nil, now, "2026-10-19 12:00:00", "2026-10-26 12:00:00")
+	p := backupsPanel(nil, now, true, "2026-10-19 12:00:00", "2026-10-26 12:00:00")
 	var ids []string
 	for _, o := range p["operations"].(rows) {
 		ids = append(ids, o["id"].(string))
@@ -160,7 +161,7 @@ func TestBackupsPanel_WindowIsTheCollectors(t *testing.T) {
 	q := backupsPanel([]bundle.Row{{"hostname": "h1", "id": "late", "operation": "backup", "final_status": "CREATING_BACKUP",
 		"start_time": "2026-10-26 11:00:00.000000", "end_time": ""}},
 		[]bundle.Row{{"hostname": "h1", "id": "late", "status": "BACKUP_CREATED", "start_time": "2026-10-26 11:00:00.000000", "end_time": "2026-10-26 13:00:00.000000"}},
-		"2026-10-19 12:00:00", "2026-10-26 12:00:00")
+		true, "2026-10-19 12:00:00", "2026-10-26 12:00:00")
 	if ops := q["operations"].(rows); len(ops) != 1 || ops[0]["status"] != "CREATING_BACKUP" {
 		t.Errorf("an operation that ended after -to: %v", ops)
 	}
@@ -182,5 +183,47 @@ func TestBackupsPanel_WindowIsTheCollectors(t *testing.T) {
 	g.WithWindow(from, time.Time{})
 	if got := g.backupWindow("2026-10-29 12:00:00", "UTC"); got.since != "2026-10-01 00:00:00" {
 		t.Errorf("-from: %+v", got)
+	}
+}
+
+// Review: the sidebar lists the sections in the order the page shows them,
+// so the scroll-spy highlight and a click move the same way.
+func TestTemplate_NavFollowsSections(t *testing.T) {
+	links := regexp.MustCompile(`<a href="#(sec-[a-z0-9-]+)"`).FindAllStringSubmatch(htmlTemplate, -1)
+	last, lastID := -1, ""
+	for _, l := range links {
+		i := strings.Index(htmlTemplate, `<section id="`+l[1]+`"`)
+		if i < 0 {
+			continue
+		}
+		if i < last {
+			t.Errorf("sidebar lists %s after %s, but the page shows it before", l[1], lastID)
+		}
+		last, lastID = i, l[1]
+	}
+}
+
+// Review: -from / -to bound the window even when the collection time is
+// unknown (system.version not collected); and without system.backups an
+// unfinished operation is unknown, not killed — it may still be running.
+func TestBackupsPanel_PartialEvidence(t *testing.T) {
+	g := NewGenerator(nil, "onprem")
+	g.WithWindow(time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 10, 2, 0, 0, 0, 0, time.UTC))
+	if got := g.backupWindow("", "UTC"); got.since != "2026-10-01 00:00:00" || got.until != "2026-10-02 00:00:00" {
+		t.Errorf("explicit bounds without a collection time: %+v", got)
+	}
+	log := []bundle.Row{{"hostname": "h1", "id": "r", "operation": "restore", "final_status": "RESTORING",
+		"start_time": "2026-10-29 07:00:00.000000", "end_time": ""}}
+	p := backupsPanel(log, nil, false, "", "")
+	ops := p["operations"].(rows)
+	if len(ops) != 1 || ops[0]["status"] != "unknown" {
+		t.Fatalf("without system.backups: %v", ops)
+	}
+	s := p["summary"].(map[string]interface{})
+	if s["killed"] != 0 || s["running"] != 0 || s["unknown"] != 1 {
+		t.Errorf("summary: %v", s)
+	}
+	if p := backupsPanel(log, nil, true, "", ""); p["operations"].(rows)[0]["status"] != "killed" {
+		t.Errorf("with an empty system.backups the operation was killed (lost on restart)")
 	}
 }

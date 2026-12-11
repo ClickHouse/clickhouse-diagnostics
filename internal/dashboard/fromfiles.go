@@ -196,14 +196,14 @@ func (g *Generator) collectFromFiles() map[string]interface{} {
 	p["distribution_queue"] = distributionQueuePanel(dq)
 
 	// ── Backups and restores (23.12+) ──
-	bl := g.backupRows("system.backup_log_30_days")
-	bn := g.backupRows("system.backups")
+	bl, _ := g.backupRows("system.backup_log_30_days")
+	bn, haveNow := g.backupRows("system.backups")
 	p["backups_window"] = g.windowLabel("last 30 days")
 	if g.essential() && g.windowFrom.IsZero() && g.windowTo.IsZero() {
 		p["backups_window"] = "last 10 days (essential run)"
 	}
 	bw := g.backupWindow(collectedRaw, tz)
-	p["backups"] = backupsPanel(bl, bn, bw.since, bw.until)
+	p["backups"] = backupsPanel(bl, bn, haveNow, bw.since, bw.until)
 
 	p["windows"] = map[string]string{"7d": g.windowLabel("last 7 days"), "3d": g.windowLabel("last 3 days")}
 
@@ -1509,11 +1509,14 @@ func sortBytes(r bundle.Row) uint64 {
 // before v0.12 — backup_log did not exist yet (code 36: merge() found no
 // table matching its regular expression). Any other failure, merge()'s
 // included, is named on the banner.
-func (g *Generator) backupRows(collector string) []bundle.Row {
+func (g *Generator) backupRows(collector string) ([]bundle.Row, bool) {
 	rs, err := g.bundle.Rows(collector)
+	if err == nil {
+		return rs, true
+	}
 	var nc *bundle.NotCollected
-	if err == nil || !errors.As(err, &nc) {
-		return rs
+	if !errors.As(err, &nc) {
+		return nil, false
 	}
 	noTableYet := strings.Contains(nc.Reason, "Code: 36") && strings.Contains(nc.Reason, "table function merge") &&
 		strings.Contains(nc.Reason, "regular expression")
@@ -1521,7 +1524,7 @@ func (g *Generator) backupRows(collector string) []bundle.Row {
 	if !quiet && (nc.State == "skipped" || nc.State == "failed") {
 		g.skippedPanels = append(g.skippedPanels, fmt.Sprintf("backups (%s %s)", collector, nc.State))
 	}
-	return nil
+	return nil, false
 }
 
 // backupWindow is the backup collector's window, in the server's timezone
@@ -1534,22 +1537,28 @@ func (g *Generator) backupWindow(collectedAt, tz string) (w struct{ since, until
 	if err != nil || tz == "" {
 		loc = time.UTC
 	}
-	now, err := time.ParseInLocation("2006-01-02 15:04:05", collectedAt, loc)
+	const layout = "2006-01-02 15:04:05"
+	// -from / -to bound the window whatever else is known; only the default
+	// look-back needs the collection time.
+	if !g.windowFrom.IsZero() {
+		w.since = g.windowFrom.In(loc).Format(layout)
+	}
+	if !g.windowTo.IsZero() {
+		w.until = g.windowTo.In(loc).Format(layout)
+	}
+	now, err := time.ParseInLocation(layout, collectedAt, loc)
 	if err != nil {
 		return w
 	}
-	const layout = "2006-01-02 15:04:05"
 	lookback := 30 * 24 * time.Hour
 	if g.essential() {
 		lookback = 10 * 24 * time.Hour
 	}
-	w.since = now.Add(-lookback).Format(layout)
-	if !g.windowFrom.IsZero() {
-		w.since = g.windowFrom.In(loc).Format(layout)
+	if w.since == "" {
+		w.since = now.Add(-lookback).Format(layout)
 	}
-	w.until = now.Format(layout)
-	if !g.windowTo.IsZero() && g.windowTo.Before(now) {
-		w.until = g.windowTo.In(loc).Format(layout)
+	if g.windowTo.IsZero() || !g.windowTo.Before(now) {
+		w.until = now.Format(layout)
 	}
 	return w
 }
@@ -1560,7 +1569,7 @@ func (g *Generator) backupWindow(collectedAt, tz string) (w struct{ since, until
 // yet (it flushes every 7.5 s). An operation whose log stops at its start
 // status and that is no longer running was killed. days counts outcomes per
 // day (running ones have none yet); summary is the header line.
-func backupsPanel(log, now []bundle.Row, since, until string) map[string]interface{} {
+func backupsPanel(log, now []bundle.Row, haveNow bool, since, until string) map[string]interface{} {
 	start := func(s string) bool { return s == "CREATING_BACKUP" || s == "RESTORING" }
 	trim := func(s string) string {
 		if len(s) > 19 {
@@ -1646,7 +1655,12 @@ func backupsPanel(log, now []bundle.Row, since, until string) map[string]interfa
 				ops = append(ops, o)
 				continue
 			}
+			// Killed only when system.backups was read and does not know it
+			// (a restart empties it); without it, it may still be running.
 			status = "killed"
+			if !haveNow {
+				status = "unknown"
+			}
 		}
 		ops = append(ops, op(r, status, r.Str("operation")))
 	}
@@ -1665,7 +1679,7 @@ func backupsPanel(log, now []bundle.Row, since, until string) map[string]interfa
 
 	type dayKey struct{ day, status string }
 	counts := map[dayKey]int{}
-	sum := map[string]interface{}{"last_success": "", "backups": 0, "restores": 0, "failed": 0, "running": 0, "killed": 0}
+	sum := map[string]interface{}{"last_success": "", "backups": 0, "restores": 0, "failed": 0, "running": 0, "killed": 0, "unknown": 0}
 	for _, o := range ops {
 		st := o["status"].(string)
 		if o["operation"] == "restore" {
@@ -1676,6 +1690,9 @@ func backupsPanel(log, now []bundle.Row, since, until string) map[string]interfa
 		switch {
 		case start(st):
 			sum["running"] = sum["running"].(int) + 1
+			continue
+		case st == "unknown":
+			sum["unknown"] = sum["unknown"].(int) + 1
 			continue
 		case st == "killed":
 			sum["killed"] = sum["killed"].(int) + 1

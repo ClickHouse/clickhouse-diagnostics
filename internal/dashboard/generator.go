@@ -1473,7 +1473,7 @@ func (g *Generator) collect() map[string]interface{} {
 	p["distributed_hourly"], p["distribution_queue"] = rows{}, rows{}
 	// Backups are drawn from the collected files only (the default jsonl
 	// output); a live (native / tsv) run leaves the section hidden.
-	p["backups"], p["backups_window"] = backupsPanel(nil, nil, "", ""), ""
+	p["backups"], p["backups_window"] = backupsPanel(nil, nil, true, "", ""), ""
 	if g.mode != "cloud" {
 		if g.hasColumn("metric_log", "ProfileEvent_DistributedAsyncInsertionFailures") {
 			p["distributed_hourly"] = distributedHourly(asRows(g.safeQuery("distributed_hourly",
@@ -2059,16 +2059,16 @@ footer{text-align:center;color:var(--ink-muted);font-size:var(--click-font-size-
   <a href="#sec-crashlog" id="nav-crashlog" style="display:none">Crash Log</a>
   <a href="#sec-pending">Pending Work</a>
   <a href="#sec-replication">Replication</a>
+  <a href="#sec-clusters" id="nav-clusters" style="display:none">Clusters</a>
   <a href="#sec-replicas" id="nav-replicas" style="display:none">Replicas</a>
   <a href="#sec-keeper" id="nav-keeper" style="display:none">Keeper</a>
-  <a href="#sec-clusters" id="nav-clusters" style="display:none">Clusters</a>
   <a href="#sec-disks">Disks</a>
   <a href="#sec-logs" id="nav-logs" style="display:none">Logs</a>
   <a href="#sec-files" id="nav-files" style="display:none">Collected Files</a>
   <a href="#sec-server-errors">Server Errors</a>
-  <a href="#sec-async-inserts" id="nav-async-inserts" style="display:none">Async Inserts</a>
-  <a href="#sec-distributed" id="nav-distributed" style="display:none">Distributed Inserts</a>
   <a href="#sec-backups" id="nav-backups" style="display:none">Backups</a>
+  <a href="#sec-distributed" id="nav-distributed" style="display:none">Distributed Inserts</a>
+  <a href="#sec-async-inserts" id="nav-async-inserts" style="display:none">Async Inserts</a>
 </nav>
 
 <main>
@@ -4631,6 +4631,7 @@ document.addEventListener('DOMContentLoaded',function(){
     parts.push(s.backups+' backup(s)', s.restores+' restore(s)');
     if(s.failed)parts.push(s.failed+' failed');
     if(s.killed)parts.push(s.killed+' killed (the log stops at its start and it is no longer running)');
+    if(s.unknown)parts.push(s.unknown+' unfinished in the log, state unknown (system.backups not collected: running or killed cannot be told)');
     if(s.running)parts.push(s.running+' running now');
     document.getElementById('backups-summary').textContent=parts.join(' · ')+'.';
     const warn=themeVar('--status-warning')||C[2];
