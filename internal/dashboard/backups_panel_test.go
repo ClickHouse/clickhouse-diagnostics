@@ -3,6 +3,7 @@ package dashboard
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"clickhouse-diagnostic/internal/bundle"
 )
@@ -27,7 +28,7 @@ func TestBackupsPanel(t *testing.T) {
 		{"id": "c", "name": "S3('b/c')", "status": "BACKUP_CREATED", "start_time": "2026-10-29 03:00:00.000000",
 			"end_time": "2026-10-29 03:30:00.000000", "total_size": "1100000000000"},
 	}
-	p := backupsPanel(log, now, "")
+	p := backupsPanel(log, now, "", "")
 	ops := p["operations"].(rows)
 	var order []string
 	for _, r := range ops {
@@ -50,7 +51,7 @@ func TestBackupsPanel(t *testing.T) {
 	if len(days) != 4 || days[0]["day"] != "2026-10-27" {
 		t.Fatalf("days: %v", days)
 	}
-	if got := backupsPanel(nil, nil, ""); len(got["operations"].(rows)) != 0 {
+	if got := backupsPanel(nil, nil, "", ""); len(got["operations"].(rows)) != 0 {
 		t.Fatalf("empty: %v", got)
 	}
 }
@@ -80,7 +81,7 @@ func TestBackupsPanel_StartRowsReplicasWindow(t *testing.T) {
 		{"hostname": "h2", "id": "new", "name": "S3('b/new')", "status": "BACKUP_CREATED",
 			"start_time": "2026-10-29 11:50:00.000000", "end_time": "2026-10-29 11:55:00.000000"},
 	}
-	p := backupsPanel(log, now, "2026-09-29 12:00:00")
+	p := backupsPanel(log, now, "2026-09-29 12:00:00", "")
 	got := map[string]string{}
 	for _, o := range p["operations"].(rows) {
 		got[o["hostname"].(string)+"|"+o["id"].(string)] = o["status"].(string)
@@ -132,5 +133,54 @@ func TestFromFiles_BackupBanner(t *testing.T) {
 				t.Errorf("banner %v, want %v: %v", found, c.banner, g.skippedPanels)
 			}
 		})
+	}
+}
+
+// Review: the panel's window is the collector's. It starts at -from, else
+// at the collection time less 30 days — 10 in an essential run, with or
+// without -to (the collector counts back from now, not from -to) — and ends
+// at the window's end: a finished operation after -to is not shown and
+// cannot be the last success.
+func TestBackupsPanel_WindowIsTheCollectors(t *testing.T) {
+	now := []bundle.Row{
+		{"hostname": "h1", "id": "early", "status": "BACKUP_CREATED", "start_time": "2026-10-20 03:00:00.000000", "end_time": "2026-10-20 03:10:00.000000"},
+		{"hostname": "h1", "id": "late", "status": "BACKUP_CREATED", "start_time": "2026-10-28 03:00:00.000000", "end_time": "2026-10-28 03:10:00.000000"},
+		{"hostname": "h1", "id": "run", "status": "CREATING_BACKUP", "start_time": "2026-10-29 11:00:00.000000", "end_time": ""},
+	}
+	p := backupsPanel(nil, now, "2026-10-19 12:00:00", "2026-10-26 12:00:00")
+	var ids []string
+	for _, o := range p["operations"].(rows) {
+		ids = append(ids, o["id"].(string))
+	}
+	if strings.Join(ids, ",") != "run,early" {
+		t.Errorf("operations %v, want the running one and the one inside the window", ids)
+	}
+	// Started before -to, ended after it: at the window's end it was
+	// running — not finished, not killed.
+	q := backupsPanel([]bundle.Row{{"hostname": "h1", "id": "late", "operation": "backup", "final_status": "CREATING_BACKUP",
+		"start_time": "2026-10-26 11:00:00.000000", "end_time": ""}},
+		[]bundle.Row{{"hostname": "h1", "id": "late", "status": "BACKUP_CREATED", "start_time": "2026-10-26 11:00:00.000000", "end_time": "2026-10-26 13:00:00.000000"}},
+		"2026-10-19 12:00:00", "2026-10-26 12:00:00")
+	if ops := q["operations"].(rows); len(ops) != 1 || ops[0]["status"] != "CREATING_BACKUP" {
+		t.Errorf("an operation that ended after -to: %v", ops)
+	}
+	if s := p["summary"].(map[string]interface{}); s["last_success"] != "2026-10-20 03:10:00" {
+		t.Errorf("last success %v — a backup after -to was taken", s["last_success"])
+	}
+
+	to := time.Date(2026, 10, 26, 12, 0, 0, 0, time.UTC)
+	g := NewGenerator(nil, "onprem").WithCollectMode("essential", "requested", nil)
+	g.WithWindow(time.Time{}, to)
+	if got := g.backupWindow("2026-10-29 12:00:00", "UTC"); got.since != "2026-10-19 12:00:00" || got.until != "2026-10-26 12:00:00" {
+		t.Errorf("essential with -to: %+v, want since = collection less 10 days, until = -to", got)
+	}
+	g = NewGenerator(nil, "onprem")
+	if got := g.backupWindow("2026-10-29 12:00:00", "UTC"); got.since != "2026-09-29 12:00:00" || got.until != "2026-10-29 12:00:00" {
+		t.Errorf("full: %+v", got)
+	}
+	from := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	g.WithWindow(from, time.Time{})
+	if got := g.backupWindow("2026-10-29 12:00:00", "UTC"); got.since != "2026-10-01 00:00:00" {
+		t.Errorf("-from: %+v", got)
 	}
 }

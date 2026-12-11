@@ -1473,7 +1473,7 @@ func (g *Generator) collect() map[string]interface{} {
 	p["distributed_hourly"], p["distribution_queue"] = rows{}, rows{}
 	// Backups are drawn from the collected files only (the default jsonl
 	// output); a live (native / tsv) run leaves the section hidden.
-	p["backups"], p["backups_window"] = backupsPanel(nil, nil, ""), ""
+	p["backups"], p["backups_window"] = backupsPanel(nil, nil, "", ""), ""
 	if g.mode != "cloud" {
 		if g.hasColumn("metric_log", "ProfileEvent_DistributedAsyncInsertionFailures") {
 			p["distributed_hourly"] = distributedHourly(asRows(g.safeQuery("distributed_hourly",
