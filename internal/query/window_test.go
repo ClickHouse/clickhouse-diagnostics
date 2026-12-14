@@ -208,7 +208,10 @@ func TestShippedQueryWindowsAllExpand(t *testing.T) {
 				t.Errorf("%s: %q has an unusable default spec %q", f, m[0], m[2])
 			}
 		}
-		if u := UnboundPlaceholders(Apply(string(b), Vars{})); len(u) > 0 {
+		// The executor skips `-- needs: lag_scope` files when no table was
+		// chosen, so bind the scope here as it is bound when they do run.
+		vars := Vars{LagScope: DryRunLagScope, LagScopeLoggers: DryRunLagScopeLoggers}
+		if u := UnboundPlaceholders(Apply(string(b), vars)); len(u) > 0 {
 			// '%salt%' is expected in gov files; named braces are not.
 			t.Errorf("%s: unbound after default expansion: %v", f, u)
 		}

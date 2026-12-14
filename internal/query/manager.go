@@ -23,11 +23,18 @@ type Manager struct {
 	lookback time.Duration
 	scope    [2]string
 	keeperDn string
+	lagScope [2]string
 }
 
 // WithKeeperDown passes the no-Keeper-session reason to the executor.
 func (m *Manager) WithKeeperDown(reason string) *Manager {
 	m.keeperDn = reason
+	return m
+}
+
+// WithLagScope passes the replication-lag table scope to the executor.
+func (m *Manager) WithLagScope(scope, loggers string) *Manager {
+	m.lagScope = [2]string{scope, loggers}
 	return m
 }
 
@@ -110,7 +117,8 @@ func (m *Manager) ExecuteQueries(client *pkg.ClickHouseClient, queriesDir string
 	// Execute the selected queries and get the specific output directory
 	executor := NewExecutor(client).WithSalt(salt).WithOutputFormat(m.format).
 		WithWindow(m.from, m.to).WithMode(m.mode).WithRecorder(m.rec).
-		WithWatchdog(m.watch).WithMaxLookback(m.lookback).WithDetachedScope(m.scope[0], m.scope[1]).WithKeeperDown(m.keeperDn)
+		WithWatchdog(m.watch).WithMaxLookback(m.lookback).WithDetachedScope(m.scope[0], m.scope[1]).WithKeeperDown(m.keeperDn).
+		WithLagScope(m.lagScope[0], m.lagScope[1])
 	finalOutputDir, err := executor.ExecuteQueries(selectedQueries, outputDir)
 	if err != nil {
 		return "", fmt.Errorf("error executing queries: %w", err)

@@ -194,6 +194,7 @@ Details: [docs/modes.md](docs/modes.md).
 | `-ca-cert <file>`, `-insecure` | An https server with a self-signed or internal-CA certificate: trust that CA, or skip verification ([details](docs/running.md#self-signed-certificates-https)) |
 | `-collect auto\|full\|essential` | How much to collect (see [What this is for](#what-this-is-for)) |
 | `-from`, `-to` | Collect this window instead of each table's default look-back |
+| `-tables` | Tables the replication-lag collectors always include (`db.table`, comma-separated; onprem and cloud). Tables with lag, Keeper or fetch trouble in the window are added automatically, up to 20; the chosen list is in the `lag-scope:` line of `execution_log.txt` |
 | `-time-budget`, `-query-timeout` | Cap the whole run and each query |
 | `-query-id`, `-normalized-query-hash` | Add a focused analysis of one query |
 | `-dry-run` | List what would run; collect nothing |

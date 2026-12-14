@@ -1,5 +1,6 @@
 -- tier: essential
-SELECT 
+SELECT
+  hostName() AS hostname,
   database,
   table,
   elapsed,

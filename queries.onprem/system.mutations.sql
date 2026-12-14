@@ -6,5 +6,7 @@ SELECT
   command,
   create_time,
   parts_to_do_names,
-  parts_to_do
+  parts_to_do,
+  is_done,
+  latest_fail_reason
 FROM system.mutations

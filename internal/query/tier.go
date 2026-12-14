@@ -39,6 +39,13 @@ var reNeedsKeeper = regexp.MustCompile(`(?m)^\s*--\s*needs:\s*keeper\s*$`)
 // server with no Keeper session skips it instead of waiting for its timeout.
 func NeedsKeeper(sql string) bool { return reNeedsKeeper.MatchString(sql) }
 
+var reNeedsLagScope = regexp.MustCompile(`(?m)^\s*--\s*needs:\s*lag_scope\s*$`)
+
+// NeedsLagScope reports whether a query file declares `-- needs: lag_scope`:
+// it reads only the tables the lag signal chose ({lag_scope}), and is
+// skipped when none were.
+func NeedsLagScope(sql string) bool { return reNeedsLagScope.MatchString(sql) }
+
 var reEssentialLookback = regexp.MustCompile(`(?m)^\s*--\s*essential-lookback:\s*(.*?)\s*$`)
 
 // ParseEssentialLookback reads the `-- essential-lookback: 7d` header: in an

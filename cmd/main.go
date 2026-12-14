@@ -59,6 +59,8 @@ func main() {
 	saltFlag := flag.String("salt", "", "Gov-mode hashing salt (8–64 alphanumeric chars; prompts interactively if empty)")
 	queryIDFlag := flag.String("query-id", "", "Run query analysis focused on this query_id (UUID)")
 	normalizedHashFlag := flag.String("normalized-query-hash", "", "Run query analysis focused on this normalized_query_hash (uint64)")
+	tablesFlag := flag.String("tables", "", "Comma-separated database.table list the replication-lag collectors always include "+
+		"(onprem and cloud; tables with lag, Keeper or fetch trouble in the window are added automatically, up to 20 in total)")
 	fromFlag := flag.String("from", "", "Start of the collection window (RFC3339 or YYYY-MM-DD). "+
 		"Overrides the per-query default look-back (7 days for most log tables, 1 day for text_log). "+
 		"Also sets the query-analysis window")
@@ -587,6 +589,19 @@ func main() {
 		return
 	}
 
+	// The replication-lag collectors read per-table log lines and part names;
+	// gov has no hashed variant of them, so it refuses -tables like the
+	// query-analysis flags.
+	lagExplicit, err := query.ParseTablesFlag(*tablesFlag)
+	if err != nil {
+		fmt.Println("Error: " + err.Error())
+		return
+	}
+	if mode == "gov" && len(lagExplicit) > 0 {
+		fmt.Println("Error: -tables is not supported in gov mode (the replication-lag collectors have no gov variant)")
+		return
+	}
+
 	// Same reasoning for text_log: its messages are free-form text carrying
 	// raw SQL, identifiers and file paths. Hashing a log line destroys the
 	// only thing that makes it useful, so gov refuses rather than shipping
@@ -702,11 +717,43 @@ func main() {
 		fmt.Printf("Collection window: %s\n", describeWindow(collectFrom, collectTo))
 	}
 
+	// The time budget covers the lag signal below as well as the collectors.
+	watch.Start()
+
+	// Replication-lag scope: the tables the lag collectors read (`-- needs:
+	// lag_scope`, query.LagScope). One signal query, so every replica is
+	// asked about the same tables; -tables adds named ones. Not in gov.
+	lagScope, lagScopeLoggers := "", ""
+	if effectiveMode != "gov" {
+		var note string
+		if dryRun {
+			lagScope, lagScopeLoggers = query.DryRunLagScope, query.DryRunLagScopeLoggers
+			note = "chosen at run time (dry-run shows an example table)"
+		} else if essential, _ := watch.Tripped(); essential && !query.LagScopeUsedInEssential(queriesDir, serverVersion) {
+			// No essential lag collector runs on this mode and server version:
+			// an essential run would skip them all, so do not load the
+			// server to choose tables.
+			note = "none — essential collection, no essential lag collector for this mode and server version"
+		} else {
+			// One query per source, so a server without text_log or part_log
+			// still gets its lagging-now tables. Inside the time budget and
+			// seen by the watchdog, like any collector.
+			cands, serr := query.RunLagSignal(effectiveMode,
+				query.Vars{Mode: effectiveMode, From: collectFrom, To: collectTo},
+				client.ExecuteQueryReal, watch.Observe, watch.OverBudget)
+			chosen, dropped := query.ChooseLagTables(lagExplicit, cands, query.LagScopeMax)
+			lagScope, lagScopeLoggers = query.LagScope(chosen), query.LagScopeLoggers(chosen)
+			note = query.LagScopeNote(chosen, dropped, serr)
+		}
+		rec.SetMeta("lag-scope", note)
+		fmt.Println("Lag scope: " + note)
+	}
+
 	// Find and execute queries - get the specific folder path
 	queryManager := query.NewManager().WithOutputFormat(outputFormat).
 		WithWindow(collectFrom, collectTo).WithMode(effectiveMode).WithRecorder(rec).WithWatchdog(watch).
-		WithDetachedScope(detachedScope, detachedScopeP).WithKeeperDown(keeperDownReason)
-	watch.Start()
+		WithDetachedScope(detachedScope, detachedScopeP).WithKeeperDown(keeperDownReason).
+		WithLagScope(lagScope, lagScopeLoggers)
 	phaseStart := time.Now()
 	finalOutputDir, err := queryManager.ExecuteQueries(client, queriesDir, serverVersion, outputDir, govSalt)
 	rec.Phase("collectors", time.Since(phaseStart), "")

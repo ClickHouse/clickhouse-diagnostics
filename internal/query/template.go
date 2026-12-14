@@ -94,6 +94,12 @@ type Vars struct {
 	// every table ("1"); see DetachedScope.
 	DetachedScope  string
 	DetachedScopeP string
+
+	// LagScope / LagScopeLoggers fill {lag_scope} and {lag_scope_loggers}
+	// (see LagScope). Empty leaves them unbound: the executor skips
+	// `-- needs: lag_scope` files before binding when no table was chosen.
+	LagScope        string
+	LagScopeLoggers string
 }
 
 // Apply substitutes every placeholder in sql whose value is present in
@@ -106,6 +112,8 @@ type Vars struct {
 //	{from:15d}, {to:now}      — the flag value if given, else the
 //	                            query's own default window
 //	'%salt%'                  — '<gov-salt>'
+//	{lag_scope}               — (database, table) IN ((…), …)
+//	{lag_scope_loggers}       — (startsWith(logger_name, 'db.t ') OR …)
 //
 // Placeholders whose corresponding Vars field is empty are left intact
 // — the executor's empty-placeholder check then refuses to send the
@@ -115,6 +123,12 @@ func Apply(sql string, vars Vars) string {
 	sql = expandWindowPlaceholders(sql, vars.From, vars.To, vars.MaxLookback)
 	sql = strings.ReplaceAll(sql, "{detached_scope_p}", scopeOr1(vars.DetachedScopeP))
 	sql = strings.ReplaceAll(sql, "{detached_scope}", scopeOr1(vars.DetachedScope))
+	if vars.LagScopeLoggers != "" {
+		sql = strings.ReplaceAll(sql, "{lag_scope_loggers}", vars.LagScopeLoggers)
+	}
+	if vars.LagScope != "" {
+		sql = strings.ReplaceAll(sql, "{lag_scope}", vars.LagScope)
+	}
 
 	if vars.QueryID != "" {
 		sql = strings.ReplaceAll(sql, "{query_id}", "'"+vars.QueryID+"'")
