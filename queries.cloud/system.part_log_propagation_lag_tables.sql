@@ -16,7 +16,13 @@
 -- Cloud only: it needs every replica's part_log. Both sides are read as
 -- subqueries over clusterAllReplicas, limited to the chosen tables, and
 -- joined on the initiator (joining a fan-out to a fan-out would run the
--- right side on every replica). Window: 6 h by default. ≤ 500 rows.
+-- right side on every replica). Window: 2 h by default (a 30-replica
+-- cluster logs ~1.7 M DownloadPart an hour); -from/-to override it. As in
+-- the core engineers' query, parts are those created in the window, and
+-- downloads and restarts are read until 3 h after its end (never past now),
+-- so a part created near the end still finds its downloads. Note: on
+-- SharedMergeTree over shared storage (e.g. ClickHouse Cloud) replicas
+-- rarely download new parts, so this is mostly empty there. ≤ 500 rows.
 WITH
 restarts AS
 (
@@ -25,7 +31,7 @@ restarts AS
     (
         SELECT hostName() AS hostname, min(event_time - toIntervalSecond(toUInt64(value))) AS started_at
         FROM clusterAllReplicas(default, system.asynchronous_metric_log)
-        WHERE event_date >= toDate({from:6h}, timezone()) AND event_date <= toDate({to:now}, timezone()) AND event_time > {from:6h} AND event_time <= {to:now}
+        WHERE event_date >= toDate({from:2h}, timezone()) AND event_date <= toDate(least({to:now} + toIntervalHour(3), now()), timezone()) AND event_time > {from:2h} AND event_time <= least({to:now} + toIntervalHour(3), now())
           AND metric = 'Uptime' AND value < 3600
         GROUP BY hostname, intDiv(toUnixTimestamp(event_time - toIntervalSecond(toUInt64(value))), 600)
     )
@@ -35,7 +41,7 @@ created AS
 (
     SELECT database, table, part_name, min(event_time) AS created_at
     FROM clusterAllReplicas(default, system.part_log)
-    WHERE event_date >= toDate({from:6h}, timezone()) AND event_date <= toDate({to:now}, timezone()) AND event_time > {from:6h} AND event_time <= {to:now}
+    WHERE event_date >= toDate({from:2h}, timezone()) AND event_date <= toDate({to:now}, timezone()) AND event_time > {from:2h} AND event_time <= {to:now}
       AND event_type = 'NewPart' AND {lag_scope}
     GROUP BY database, table, part_name
 ),
@@ -43,7 +49,7 @@ downloads AS
 (
     SELECT hostName() AS hostname, database, table, part_name, event_time AS downloaded_at
     FROM clusterAllReplicas(default, system.part_log)
-    WHERE event_date >= toDate({from:6h}, timezone()) AND event_date <= toDate({to:now}, timezone()) AND event_time > {from:6h} AND event_time <= {to:now}
+    WHERE event_date >= toDate({from:2h}, timezone()) AND event_date <= toDate(least({to:now} + toIntervalHour(3), now()), timezone()) AND event_time > {from:2h} AND event_time <= least({to:now} + toIntervalHour(3), now())
       AND event_type = 'DownloadPart' AND {lag_scope}
 )
 SELECT

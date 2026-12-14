@@ -274,3 +274,35 @@ func TestLagQueries_BoundEventDateBothWays(t *testing.T) {
 		}
 	}
 }
+
+// part_log_propagation_lag_tables follows the core engineers' query: parts
+// created in the window, downloads (and restarts) read until 3 h after its
+// end — never past now — so a part created near the end still finds its
+// downloads. The default window is 2 h: a 30-replica cluster logs ~1.7 M
+// DownloadPart events an hour.
+func TestPropagationLag_WindowAndLateDownloads(t *testing.T) {
+	body := readFileForTest(t, "../../queries.cloud/system.part_log_propagation_lag_tables.sql")
+	if strings.Contains(body, "{from:6h}") || !strings.Contains(body, "{from:2h}") {
+		t.Error("default window must be 2 h")
+	}
+	late := "least({to:now} + toIntervalHour(3), now())"
+	cte := func(name, next string) string {
+		i := strings.Index(body, name+" AS")
+		j := strings.Index(body, next)
+		if i < 0 || j < i {
+			t.Fatalf("CTE %s not found", name)
+		}
+		return body[i:j]
+	}
+	for name, c := range map[string]string{
+		"restarts":  cte("restarts", "created AS"),
+		"downloads": cte("downloads", "\nSELECT"),
+	} {
+		if !strings.Contains(c, "event_time <= "+late) || !strings.Contains(c, "event_date <= toDate("+late) {
+			t.Errorf("%s must read until %s", name, late)
+		}
+	}
+	if c := cte("created", "downloads AS"); strings.Contains(c, "toIntervalHour") || !strings.Contains(c, "event_time <= {to:now}") {
+		t.Error("created must stay inside the window")
+	}
+}
