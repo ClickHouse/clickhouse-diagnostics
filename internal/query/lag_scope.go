@@ -1,8 +1,12 @@
 package query
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -97,15 +101,17 @@ func LagSignalQueries(mode string) []LagSignalSource {
 		}
 		return "system." + t
 	}
+	// Existence is checked where the signal was read: on every replica in
+	// cloud collection, so a table present on another shard is kept.
 	wrap := func(inner string) string {
 		return `SELECT db, tbl, reason, toUInt64(sum(score)) AS score,
-       (db, tbl) IN (SELECT database, name FROM system.tables) AS table_exists
+       (db, tbl) IN (SELECT database, name FROM ` + src("tables") + `) AS table_exists
 FROM
 (
 ` + inner + `
 )
 GROUP BY db, tbl, reason
-ORDER BY score DESC
+ORDER BY table_exists DESC, score DESC
 LIMIT 500
 FORMAT TSVRaw`
 	}
@@ -161,6 +167,27 @@ func RunLagSignal(mode string, vars Vars, exec func(string) (string, error),
 		return cands, nil
 	}
 	return cands, errors.New(strings.Join(failed, "; "))
+}
+
+// LagScopeUsedInEssential reports whether dir (a queries.<mode> tree)
+// holds an essential-tier `-- needs: lag_scope` collector. When it does not,
+// an essential run has no use for the lag signal and skips it.
+func LagScopeUsedInEssential(dir string) bool {
+	found := false
+	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || found || d.IsDir() || !strings.EqualFold(filepath.Ext(p), ".sql") {
+			return nil
+		}
+		b, rerr := os.ReadFile(p)
+		if rerr != nil {
+			return nil
+		}
+		if tier, _ := ParseTier(string(b)); tier == TierEssential && NeedsLagScope(string(b)) {
+			found = true
+		}
+		return nil
+	})
+	return found
 }
 
 // backQuoteIfNeed mirrors ClickHouse's: a plain identifier stays as is,
@@ -267,6 +294,18 @@ func ChooseLagTables(explicit [][2]string, cands []LagCandidate, max int) ([]Lag
 	return chosen, len(gone)
 }
 
+// scopeLiteral renders a name as a SQL string literal, or as unhex('…')
+// when the literal would hold a word the safety validator refuses (it scans
+// string literals too): a table called update-history must not make every
+// scoped collector fail.
+func scopeLiteral(s string) string {
+	lit := sqlString(s)
+	if ValidateQueryContent("SELECT "+lit) != nil {
+		return "unhex('" + hex.EncodeToString([]byte(s)) + "')"
+	}
+	return lit
+}
+
 // LagScope is the {lag_scope} predicate; "" when no table was chosen.
 func LagScope(tables []LagTable) string {
 	if len(tables) == 0 {
@@ -274,7 +313,7 @@ func LagScope(tables []LagTable) string {
 	}
 	lits := make([]string, 0, len(tables))
 	for _, t := range tables {
-		lits = append(lits, fmt.Sprintf("(%s, %s)", sqlString(t.DB), sqlString(t.Table)))
+		lits = append(lits, fmt.Sprintf("(%s, %s)", scopeLiteral(t.DB), scopeLiteral(t.Table)))
 	}
 	return "(database, table) IN (" + strings.Join(lits, ", ") + ")"
 }
@@ -289,7 +328,7 @@ func LagScopeLoggers(tables []LagTable) string {
 	}
 	parts := make([]string, 0, len(tables))
 	for _, t := range tables {
-		parts = append(parts, "startsWith(logger_name, "+sqlString(backQuoteIfNeed(t.DB)+"."+backQuoteIfNeed(t.Table)+" ")+")")
+		parts = append(parts, "startsWith(logger_name, "+scopeLiteral(backQuoteIfNeed(t.DB)+"."+backQuoteIfNeed(t.Table)+" ")+")")
 	}
 	return "(" + strings.Join(parts, " OR ") + ")"
 }

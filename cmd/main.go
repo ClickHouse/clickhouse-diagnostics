@@ -729,6 +729,10 @@ func main() {
 		if dryRun {
 			lagScope, lagScopeLoggers = query.DryRunLagScope, query.DryRunLagScopeLoggers
 			note = "chosen at run time (dry-run shows an example table)"
+		} else if essential, _ := watch.Tripped(); essential && !query.LagScopeUsedInEssential(queriesDir) {
+			// Every lag collector of this mode is full-tier: an essential run
+			// would skip them, so do not load the server to choose tables.
+			note = "none — essential collection, this mode has no essential lag collector"
 		} else {
 			// One query per source, so a server without text_log or part_log
 			// still gets its lagging-now tables. Inside the time budget and

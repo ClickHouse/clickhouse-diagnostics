@@ -2,6 +2,7 @@ package query
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -348,5 +349,92 @@ func TestRunLagSignal_ObservesAndStops(t *testing.T) {
 	}
 	if err == nil || !strings.Contains(err.Error(), "text_log: Code: 159") || !strings.Contains(err.Error(), "TIMEOUT_EXCEEDED; part_log: skipped, time budget spent") {
 		t.Errorf("err %v", err)
+	}
+}
+
+// A table name holding a word the safety validator refuses (it scans string
+// literals too) must not make every scoped collector fail: such a name is
+// rendered as unhex('…'), everything else stays a readable literal.
+func TestLagScope_KeywordNamesPassValidation(t *testing.T) {
+	tb := []LagTable{{DB: "db", Table: "update-history"}, {DB: "db", Table: "events"}}
+	for _, sql := range []string{
+		"SELECT 1 FROM system.part_log WHERE " + LagScope(tb),
+		"SELECT 1 FROM system.text_log WHERE " + LagScopeLoggers(tb),
+	} {
+		if err := ValidateQueryContent(sql); err != nil {
+			t.Errorf("refused: %v\n%s", err, sql)
+		}
+		if !strings.Contains(sql, "unhex('") || !strings.Contains(sql, "'events'") && !strings.Contains(sql, "'db.events '") {
+			t.Errorf("want unhex for the keyword name only:\n%s", sql)
+		}
+	}
+	if got := LagScope(tb[:1]); !strings.Contains(got, "unhex('7570646174652d686973746f7279')") {
+		t.Errorf("got %s", got)
+	}
+}
+
+// Cloud signal sources check existence on every replica, and rank existing
+// tables first so dropped ones cannot fill the 500-row cap.
+func TestLagSignalQueries_ExistenceAcrossReplicasFirst(t *testing.T) {
+	for _, mode := range []string{"onprem", "cloud"} {
+		want := "SELECT database, name FROM system.tables"
+		if mode == "cloud" {
+			want = "SELECT database, name FROM clusterAllReplicas(default, system.tables)"
+		}
+		for _, s := range LagSignalQueries(mode) {
+			if !strings.Contains(s.SQL, want) {
+				t.Errorf("%s/%s: existence check must be %q", mode, s.Name, want)
+			}
+			if !strings.Contains(s.SQL, "ORDER BY table_exists DESC, score DESC") {
+				t.Errorf("%s/%s: existing tables must sort first", mode, s.Name)
+			}
+		}
+	}
+}
+
+// An essential run only uses the lag scope if some essential-tier lag
+// collector exists for the mode; otherwise the signal step is skipped.
+func TestLagScopeUsedInEssential(t *testing.T) {
+	dir := t.TempDir()
+	write := func(rel, body string) {
+		p := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("system.a.sql", "-- needs: lag_scope\nSELECT 1")
+	write("system.b.sql", "-- tier: essential\nSELECT 1")
+	if LagScopeUsedInEssential(dir) {
+		t.Error("no essential lag collector yet")
+	}
+	write("26.6.1.0/system.c.sql", "-- tier: essential\n-- needs: lag_scope\nSELECT 1")
+	if !LagScopeUsedInEssential(dir) {
+		t.Error("an essential lag collector in a version dir counts")
+	}
+	if LagScopeUsedInEssential("../../queries.onprem") {
+		t.Error("onprem ships no essential lag collector today")
+	}
+	if !LagScopeUsedInEssential("../../queries.cloud") {
+		t.Error("cloud ships essential lag collectors")
+	}
+}
+
+// Cross-shard: Keeper paths come from every replica, and each download is
+// matched to the latest creation of that part name before it (ASOF), not
+// to the earliest anywhere — part names repeat across shards.
+func TestLagCollectors_CrossShard(t *testing.T) {
+	zk := readFileForTest(t, "../../queries.cloud/26.3.1.0/system.aggregated_zookeeper_log_lag_tables.sql")
+	if !strings.Contains(zk, "FROM clusterAllReplicas(default, system.replicas)") || !strings.Contains(zk, "groupUniqArray(") {
+		t.Error("cloud Keeper paths must be gathered across replicas")
+	}
+	pr := readFileForTest(t, "../../queries.cloud/system.part_log_propagation_lag_tables.sql")
+	if !strings.Contains(pr, "ASOF INNER JOIN created AS c") || !strings.Contains(pr, "d.downloaded_at >= c.created_at") {
+		t.Error("downloads must ASOF-join the latest earlier creation")
+	}
+	if strings.Contains(pr, "min(event_time) AS created_at") {
+		t.Error("created must keep each creation, not the earliest across shards")
 	}
 }

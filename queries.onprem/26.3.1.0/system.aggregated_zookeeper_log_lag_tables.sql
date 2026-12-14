@@ -11,7 +11,7 @@
 -- Window: 6 h by default. Rows capped at 200 000.
 WITH
 (
-    SELECT groupArray((concat(database, '.', table), zookeeper_path))
+    SELECT groupUniqArray((concat(database, '.', table), zookeeper_path))
     FROM system.replicas
     WHERE {lag_scope}
 ) AS paths

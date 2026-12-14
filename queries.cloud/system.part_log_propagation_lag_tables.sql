@@ -13,6 +13,9 @@
 -- few parts here — asynchronous_metric_log_lag_by_minute_1_day (delay per
 -- minute) and part_log_lag_tables_by_minute (downloads per minute) show its
 -- length. Measured on a 150 s stall: 5 of 15 inserts matched, max 63 s.
+-- Part names repeat across shards (block numbers are per replication
+-- group), so each download is matched to the latest creation of that name
+-- before it (ASOF JOIN), not to the earliest anywhere.
 -- Cloud only: it needs every replica's part_log. Both sides are read as
 -- subqueries over clusterAllReplicas, limited to the chosen tables, and
 -- joined on the initiator (joining a fan-out to a fan-out would run the
@@ -40,11 +43,10 @@ restarts AS
 ),
 created AS
 (
-    SELECT database, table, part_name, min(event_time) AS created_at
+    SELECT DISTINCT database, table, part_name, event_time AS created_at
     FROM clusterAllReplicas(default, system.part_log)
     WHERE event_date >= toDate({from:2h}, timezone()) AND event_date <= toDate({to:now}, timezone()) AND event_time > {from:2h} AND event_time <= {to:now}
       AND event_type = 'NewPart' AND {lag_scope}
-    GROUP BY database, table, part_name
 ),
 downloads AS
 (
@@ -76,7 +78,8 @@ FROM
         if(empty(arrayFilter(s -> s <= d.downloaded_at, r.starts)), NULL,
            dateDiff('minute', arrayMax(arrayFilter(s -> s <= d.downloaded_at, r.starts)), d.downloaded_at)) AS minutes_after_restart
     FROM downloads AS d
-    INNER JOIN created AS c ON d.database = c.database AND d.table = c.table AND d.part_name = c.part_name
+    ASOF INNER JOIN created AS c
+        ON d.database = c.database AND d.table = c.table AND d.part_name = c.part_name AND d.downloaded_at >= c.created_at
     LEFT JOIN restarts AS r ON d.hostname = r.hostname
 )
 WHERE NOT catch_up_after_restart
