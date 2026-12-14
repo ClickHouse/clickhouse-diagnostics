@@ -25,7 +25,7 @@ restarts AS
     (
         SELECT hostName() AS hostname, min(event_time - toIntervalSecond(toUInt64(value))) AS started_at
         FROM clusterAllReplicas(default, system.asynchronous_metric_log)
-        WHERE event_date >= toDate({from:6h}, timezone()) AND event_time > {from:6h} AND event_time <= {to:now}
+        WHERE event_date >= toDate({from:6h}, timezone()) AND event_date <= toDate({to:now}, timezone()) AND event_time > {from:6h} AND event_time <= {to:now}
           AND metric = 'Uptime' AND value < 3600
         GROUP BY hostname, intDiv(toUnixTimestamp(event_time - toIntervalSecond(toUInt64(value))), 600)
     )
@@ -35,7 +35,7 @@ created AS
 (
     SELECT database, table, part_name, min(event_time) AS created_at
     FROM clusterAllReplicas(default, system.part_log)
-    WHERE event_date >= toDate({from:6h}, timezone()) AND event_time > {from:6h} AND event_time <= {to:now}
+    WHERE event_date >= toDate({from:6h}, timezone()) AND event_date <= toDate({to:now}, timezone()) AND event_time > {from:6h} AND event_time <= {to:now}
       AND event_type = 'NewPart' AND {lag_scope}
     GROUP BY database, table, part_name
 ),
@@ -43,7 +43,7 @@ downloads AS
 (
     SELECT hostName() AS hostname, database, table, part_name, event_time AS downloaded_at
     FROM clusterAllReplicas(default, system.part_log)
-    WHERE event_date >= toDate({from:6h}, timezone()) AND event_time > {from:6h} AND event_time <= {to:now}
+    WHERE event_date >= toDate({from:6h}, timezone()) AND event_date <= toDate({to:now}, timezone()) AND event_time > {from:6h} AND event_time <= {to:now}
       AND event_type = 'DownloadPart' AND {lag_scope}
 )
 SELECT

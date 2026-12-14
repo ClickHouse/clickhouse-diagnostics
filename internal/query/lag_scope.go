@@ -116,7 +116,7 @@ FORMAT TSVRaw`
     SELECT ` + loggerTableSQL + `,
            'log lines' AS reason, count() AS score
     FROM ` + src("text_log") + `
-    WHERE event_date >= toDate({from:6h}, timezone()) AND event_time > {from:6h} AND event_time <= {to:now}
+    WHERE event_date >= toDate({from:6h}, timezone()) AND event_date <= toDate({to:now}, timezone()) AND event_time > {from:6h} AND event_time <= {to:now}
       AND level IN ('Fatal', 'Critical', 'Error', 'Warning')
       AND (match(logger_name, '\\((Fetcher|PartsUpdate[A-Za-z]*|[A-Za-z]*RestartingThread|ReplicatedMergeTreeQueue|[A-Za-z]*ReplicaSet[A-Za-z]*)\\)$')
            OR message ILIKE '%Keeper%' OR message ILIKE '%Session expired%' OR message ILIKE '%fetch%')
@@ -124,7 +124,7 @@ FORMAT TSVRaw`
     HAVING db != '' AND tbl != ''`)},
 		{"part_log", wrap(`    SELECT database AS db, table AS tbl, 'failed fetches' AS reason, count() AS score
     FROM ` + src("part_log") + `
-    WHERE event_date >= toDate({from:6h}, timezone()) AND event_time > {from:6h} AND event_time <= {to:now}
+    WHERE event_date >= toDate({from:6h}, timezone()) AND event_date <= toDate({to:now}, timezone()) AND event_time > {from:6h} AND event_time <= {to:now}
       AND event_type = 'DownloadPart' AND error != 0
     GROUP BY db, tbl`)},
 	}
@@ -164,13 +164,14 @@ func ParseLagSignal(tsv string) []LagCandidate {
 }
 
 // ChooseLagTables ranks: named tables first, then tables lagging now by
-// delay, then the rest by summed signal count; one entry per table with its
+// delay alone, then the rest by summed signal count; one entry per table with its
 // reasons joined. Tables that no longer exist are counted in dropped, not
 // chosen. max caps the total; named tables are all kept even beyond it.
 func ChooseLagTables(explicit [][2]string, cands []LagCandidate, max int) ([]LagTable, int) {
 	type agg struct {
 		LagTable
 		lagging bool
+		delay   uint64 // seconds, from "lagging now"; ranks lagging tables
 		reasons []string
 	}
 	seen := map[[2]string]bool{}
@@ -201,6 +202,7 @@ func ChooseLagTables(explicit [][2]string, cands []LagCandidate, max int) ([]Lag
 		}
 		if c.Reason == "lagging now" {
 			a.lagging = true
+			a.delay = c.Score
 			a.reasons = append([]string{fmt.Sprintf("lagging now, %d", c.Score)}, a.reasons...)
 		} else {
 			a.reasons = append(a.reasons, fmt.Sprintf("%s %d", c.Reason, c.Score))
@@ -211,6 +213,11 @@ func ChooseLagTables(explicit [][2]string, cands []LagCandidate, max int) ([]Lag
 		a, b := byKey[keys[i]], byKey[keys[j]]
 		if a.lagging != b.lagging {
 			return a.lagging
+		}
+		// Delay is seconds and the other signals are counts: lagging
+		// tables rank by delay alone, the rest by their summed counts.
+		if a.lagging {
+			return a.delay > b.delay
 		}
 		return a.Score > b.Score
 	})
@@ -269,7 +276,7 @@ func LagScopeNote(tables []LagTable, dropped int, signalErr error) string {
 		}
 	}
 	if dropped > 0 {
-		fmt.Fprintf(&b, "; %d named table(s) no longer exist", dropped)
+		fmt.Fprintf(&b, "; %d automatically found table(s) no longer exist", dropped)
 	}
 	if signalErr != nil {
 		msg := strings.Join(strings.Fields(signalErr.Error()), " ")

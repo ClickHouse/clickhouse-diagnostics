@@ -2,6 +2,8 @@ package query
 
 import (
 	"errors"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -162,7 +164,7 @@ func TestLagScopeNote(t *testing.T) {
 	}
 	tb := []LagTable{{"db", "t", "lagging now, 3600", 3600}, {"db", "u", "log lines 4", 4}}
 	got := LagScopeNote(tb, 2, nil)
-	for _, want := range []string{"2 table(s)", "db.t (lagging now, 3600)", "db.u (log lines 4)", "2 named table(s) no longer exist"} {
+	for _, want := range []string{"2 table(s)", "db.t (lagging now, 3600)", "db.u (log lines 4)", "2 automatically found table(s) no longer exist"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("%q missing %q", got, want)
 		}
@@ -232,5 +234,43 @@ func TestTextLogLagMessagesUsesLoggerExtraction(t *testing.T) {
 	}
 	if n != 2 {
 		t.Fatalf("want the cloud and onprem files, found %d", n)
+	}
+}
+
+// Lagging tables rank by delay alone: seconds of delay and counts of log
+// lines are different units, and a chatty table that barely lags must not
+// push a stuck one out of the cap.
+func TestChooseLagTables_LaggingRankByDelay(t *testing.T) {
+	cands := []LagCandidate{
+		{"db", "chatty", "lagging now", 61, true},
+		{"db", "chatty", "log lines", 100000, true},
+		{"db", "stuck", "lagging now", 5000, true},
+	}
+	chosen, _ := ChooseLagTables(nil, cands, 1)
+	if len(chosen) != 1 || chosen[0].Table != "stuck" {
+		t.Fatalf("want the 5000 s table, got %+v", chosen)
+	}
+}
+
+// Every lag file and signal source that bounds event_date from below must
+// bound it from above too, or a historical -to still opens every later
+// daily partition.
+func TestLagQueries_BoundEventDateBothWays(t *testing.T) {
+	check := func(name, sql string) {
+		lo := regexp.MustCompile(`event_date\s*>=`).FindAllStringIndex(sql, -1)
+		hi := regexp.MustCompile(`event_date\s*<=`).FindAllStringIndex(sql, -1)
+		if len(lo) != len(hi) {
+			t.Errorf("%s: %d lower event_date bounds, %d upper", name, len(lo), len(hi))
+		}
+	}
+	for _, mode := range []string{"onprem", "cloud"} {
+		for _, s := range LagSignalQueries(mode) {
+			check(mode+"/signal "+s.Name, s.SQL)
+		}
+	}
+	for _, path := range realRepoSQLFiles(t) {
+		if strings.Contains(filepath.Base(path), "lag_") || strings.Contains(filepath.Base(path), "_lag") {
+			check(path, readFileForTest(t, path))
+		}
 	}
 }

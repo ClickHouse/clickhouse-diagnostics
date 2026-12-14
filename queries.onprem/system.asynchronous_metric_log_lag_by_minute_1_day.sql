@@ -18,7 +18,7 @@ SELECT
     maxIf(value, metric = 'ReplicasMaxMergesInQueue')      AS max_merges_in_queue
 FROM system.asynchronous_metric_log
 WHERE metric IN ('ReplicasMaxAbsoluteDelay', 'ReplicasMaxQueueSize', 'ReplicasMaxInsertsInQueue', 'ReplicasMaxMergesInQueue')
-  AND event_date >= toDate({from:1d}, timezone()) AND event_time > {from:1d} AND event_time <= {to:now}
+  AND event_date >= toDate({from:1d}, timezone()) AND event_date <= toDate({to:now}, timezone()) AND event_time > {from:1d} AND event_time <= {to:now}
 GROUP BY hostname, time
 ORDER BY hostname, time
 LIMIT 100000
