@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "tool": "clickhouse-diagnostic",
-  "inputs_sha256": "9f36ea7a731826c4d70e37c9c21036f8759166a9e783f1c06499056cca66a07f",
+  "inputs_sha256": "7c838d45c2d55912631bc97a644e783cd8ae53a684991e09045ab457161fa4f3",
   "scope": [
     "Every statement sent to ClickHouse is a read-only SELECT (or EXPLAIN ESTIMATE in -dry-run), validated before sending (no ';', no DML/DDL keyword) and sent with readonly=1.",
     "Only tables of the system database are queried; no customer table is ever selected.",
@@ -141,6 +141,7 @@
           "collectors": [
             "system.aggregated_zookeeper_log_by_hour_2_days",
             "system.aggregated_zookeeper_log_by_minute_1_day",
+            "system.aggregated_zookeeper_log_lag_tables",
             "system.aggregated_zookeeper_log_paths_1_day"
           ]
         },
@@ -153,6 +154,7 @@
         {
           "table": "system.asynchronous_metric_log",
           "collectors": [
+            "system.asynchronous_metric_log_lag_by_minute_1_day",
             "system.asynchronous_metric_log_replication_3_days"
           ]
         },
@@ -298,7 +300,8 @@
         {
           "table": "system.part_log",
           "collectors": [
-            "system.part_log_3_days"
+            "system.part_log_3_days",
+            "system.part_log_lag_tables_by_minute"
           ]
         },
         {
@@ -319,6 +322,7 @@
         {
           "table": "system.query_log",
           "collectors": [
+            "system.query_log_by_host_10m_1_day",
             "system.query_log_by_hour_7_days",
             "system.query_log_by_pattern_7_days",
             "system.query_log_details_7_days",
@@ -328,6 +332,7 @@
         {
           "table": "system.replicas",
           "collectors": [
+            "system.aggregated_zookeeper_log_lag_tables",
             "system.replicas",
             "system.replicas_problem_tables"
           ]
@@ -378,8 +383,10 @@
           "table": "system.text_log",
           "collectors": [
             "system.text_log",
+            "system.text_log_by_template_1_day",
             "system.text_log_histogram_1_day",
-            "system.text_log_keeper_1_day"
+            "system.text_log_keeper_1_day",
+            "system.text_log_lag_tables_messages"
           ]
         },
         {
@@ -516,6 +523,71 @@
                 }
               ],
               "sql": "-- Keeper requests per minute over the last day: WHEN Keeper got slow, busy or\n-- started failing for this server — the minute of a latency jump, a restart\n-- burst, or traffic collapsing. Built from system.aggregated_zookeeper_log\n-- (on by default since 25.9).\n--   ops / in_multi      standalone requests / sub-requests inside Multi\n--   avg_latency_us      weighted by count, standalone requests only\n--   worst_group_latency_us  slowest (session, path, operation) group that minute\n--   failed              non-ZOK responses; loss_failures the subset that means\n--                       the session itself was in trouble (connection loss,\n--                       session expired, operation timeout)\n-- Version-only (26.3+, needs `is_subrequest`): older servers skip this file.\nSELECT\n    toStartOfMinute(event_time)                                     AS time,\n    sumIf(count, is_subrequest = 0)                                 AS ops,\n    sumIf(count, is_subrequest = 1)                                 AS in_multi,\n    round(sumIf(average_latency * count, is_subrequest = 0) / nullIf(ops, 0)) AS avg_latency_us,\n    maxIf(average_latency, is_subrequest = 0)                       AS worst_group_latency_us,\n    sum(arraySum(mapValues(mapFilter((code, n) -> code != 'ZOK', errors)))) AS failed,\n    sum(arraySum(mapValues(mapFilter((code, n) -> code IN ('ZCONNECTIONLOSS', 'ZSESSIONEXPIRED', 'ZOPERATIONTIMEOUT'), errors)))) AS loss_failures,\n    uniq(session_id)                                                AS sessions\nFROM system.aggregated_zookeeper_log\nWHERE event_date >= toDate(now() - INTERVAL 1 DAY, timezone()) AND event_date <= toDate(now(), timezone())\n  AND event_time > now() - INTERVAL 1 DAY AND event_time <= now()\nGROUP BY time\nORDER BY time\nLIMIT 20000"
+            }
+          ]
+        },
+        {
+          "name": "system.aggregated_zookeeper_log_lag_tables",
+          "variants": [
+            {
+              "file": "queries.onprem/26.3.1.0/system.aggregated_zookeeper_log_lag_tables.sql",
+              "applies_from": "26.3.1.0",
+              "sha256": "6cf98bead5bdb089b9906748004d55dcef379e3cd88248f52b3d8629343ef63d",
+              "tier": "full",
+              "tables": [
+                "system.aggregated_zookeeper_log",
+                "system.replicas"
+              ],
+              "output_columns": [
+                {
+                  "name": "time",
+                  "expr": "toStartOfFiveMinutes(event_time)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "hostname",
+                  "class": "identifier"
+                },
+                {
+                  "name": "table_name",
+                  "expr": "tupleElement(arrayFirst(p -> startsWith(concat(parent_path, '/'), concat(p.2, '/')), paths), 1)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "component",
+                  "class": "identifier"
+                },
+                {
+                  "name": "operation",
+                  "class": "metadata"
+                },
+                {
+                  "name": "ops",
+                  "expr": "sumIf(count, is_subrequest = 0)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "in_multi",
+                  "expr": "sumIf(count, is_subrequest = 1)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "avg_latency_us",
+                  "expr": "round(sumIf(average_latency * count, is_subrequest = 0) / nullIf(ops, 0))",
+                  "class": "metadata"
+                },
+                {
+                  "name": "worst_group_latency_us",
+                  "expr": "maxIf(average_latency, is_subrequest = 0)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "failed",
+                  "expr": "sum(arraySum(mapValues(mapFilter((code, n) -> code != 'ZOK', errors))))",
+                  "class": "metadata"
+                }
+              ],
+              "sql": "-- needs: lag_scope\n-- Keeper requests under the chosen tables' Keeper paths, per host, table,\n-- 5 minutes, ClickHouse component and operation (26.3+:\n-- aggregated_zookeeper_log with component and is_subrequest). Answers \"did\n-- this table's Keeper reads or notifications stall on one replica\".\n-- Paths come from system.replicas.zookeeper_path on the replica running the\n-- query (a static column — no Keeper read); a row is kept when its\n-- parent_path is the table path or below it (compared with a trailing '/',\n-- so /t does not match /t2). ops = standalone requests, in_multi = inside\n-- Multi; latency weighted, standalone only; failed = non-ZOK answers.\n-- Window: 6 h by default. Rows capped at 200 000.\nWITH\n(\n    SELECT groupArray((concat(database, '.', table), zookeeper_path))\n    FROM system.replicas\n    WHERE {lag_scope}\n) AS paths\nSELECT\n    toStartOfFiveMinutes(event_time)                                                AS time,\n    hostname,\n    tupleElement(arrayFirst(p -> startsWith(concat(parent_path, '/'), concat(p.2, '/')), paths), 1) AS table_name,\n    component,\n    operation,\n    sumIf(count, is_subrequest = 0)                                                 AS ops,\n    sumIf(count, is_subrequest = 1)                                                 AS in_multi,\n    round(sumIf(average_latency * count, is_subrequest = 0) / nullIf(ops, 0))       AS avg_latency_us,\n    maxIf(average_latency, is_subrequest = 0)                                       AS worst_group_latency_us,\n    sum(arraySum(mapValues(mapFilter((code, n) -> code != 'ZOK', errors))))         AS failed\nFROM system.aggregated_zookeeper_log\nWHERE event_date >= toDate(now() - INTERVAL 6 HOUR, timezone()) AND event_date <= toDate(now(), timezone())\n  AND event_time > now() - INTERVAL 6 HOUR AND event_time <= now()\n  AND arrayExists(p -> startsWith(concat(parent_path, '/'), concat(p.2, '/')), paths)\nGROUP BY time, hostname, table_name, component, operation\nORDER BY time, hostname, table_name, ops + in_multi DESC\nLIMIT 200000"
             }
           ]
         },
@@ -678,6 +750,53 @@
                 }
               ],
               "sql": "-- 23.4+ variant: adds total_rows. The `rows` column was added to\n-- system.asynchronous_insert_log in 23.4 (absent on 22.10–23.3, which use\n-- the bytes-only variant in 22.10.1.0/).\nSELECT\n    toStartOfHour(event_time)           AS time,\n    database,\n    table,\n    status,\n    count()                             AS flushes,\n    sum(rows)                           AS total_rows,\n    sum(bytes)                          AS total_bytes,\n    -- Latency in ms from the DateTime64(6) *_microseconds columns via\n    -- float subtraction — identical to the 22.10.1.0/ rung so both files\n    -- compute latency the same way (that rung needs it to avoid\n    -- dateDiff('millisecond',…), unsupported on 22.10–22.12).\n    round(avg((toFloat64(flush_time_microseconds) - toFloat64(event_time_microseconds)) * 1000), 0)            AS avg_flush_ms,\n    round(quantile(0.9)((toFloat64(flush_time_microseconds) - toFloat64(event_time_microseconds)) * 1000), 0)  AS p90_flush_ms\nFROM system.asynchronous_insert_log\nWHERE event_time > now() - INTERVAL 7 DAY AND event_time <= now()\nGROUP BY time, database, table, status\nORDER BY time, database, table"
+            }
+          ]
+        },
+        {
+          "name": "system.asynchronous_metric_log_lag_by_minute_1_day",
+          "variants": [
+            {
+              "file": "queries.onprem/system.asynchronous_metric_log_lag_by_minute_1_day.sql",
+              "applies_from": "22.8.0.0",
+              "sha256": "615a5fe010dcfd8d28a7d061d34817a33f9762573d26f7b0be15526a44f3cbac",
+              "tier": "essential",
+              "tables": [
+                "system.asynchronous_metric_log"
+              ],
+              "output_columns": [
+                {
+                  "name": "hostname",
+                  "expr": "hostName()",
+                  "class": "identifier"
+                },
+                {
+                  "name": "time",
+                  "expr": "toStartOfMinute(event_time)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "max_absolute_delay_s",
+                  "expr": "maxIf(value, metric = 'ReplicasMaxAbsoluteDelay')",
+                  "class": "metadata"
+                },
+                {
+                  "name": "max_queue_size",
+                  "expr": "maxIf(value, metric = 'ReplicasMaxQueueSize')",
+                  "class": "metadata"
+                },
+                {
+                  "name": "max_inserts_in_queue",
+                  "expr": "maxIf(value, metric = 'ReplicasMaxInsertsInQueue')",
+                  "class": "metadata"
+                },
+                {
+                  "name": "max_merges_in_queue",
+                  "expr": "maxIf(value, metric = 'ReplicasMaxMergesInQueue')",
+                  "class": "metadata"
+                }
+              ],
+              "sql": "-- tier: essential\n-- Replication lag per host per minute over the last day: the max of the\n-- server's own Replicas* gauges (asynchronous_metric_log, one sample per\n-- update interval). asynchronous_metric_log_replication_3_days has the same\n-- series per hour; a lag that moves between replicas within an hour (one\n-- node at 58 min, then 20, then another node at 58) only shows at this\n-- grain. Restart artefact: in the minutes around a server restart\n-- ReplicasMaxAbsoluteDelay can read ~1.7e7 s (an unset timestamp), not lag —\n-- compare with system.asynchronous_metrics Uptime per host.\n-- metric is the table's primary-key prefix, so only these four series are\n-- read. Rows: 1 440 (this server).\nSELECT\n    hostName()                                             AS hostname,\n    toStartOfMinute(event_time)                            AS time,\n    maxIf(value, metric = 'ReplicasMaxAbsoluteDelay')      AS max_absolute_delay_s,\n    maxIf(value, metric = 'ReplicasMaxQueueSize')          AS max_queue_size,\n    maxIf(value, metric = 'ReplicasMaxInsertsInQueue')     AS max_inserts_in_queue,\n    maxIf(value, metric = 'ReplicasMaxMergesInQueue')      AS max_merges_in_queue\nFROM system.asynchronous_metric_log\nWHERE metric IN ('ReplicasMaxAbsoluteDelay', 'ReplicasMaxQueueSize', 'ReplicasMaxInsertsInQueue', 'ReplicasMaxMergesInQueue')\n  AND event_date >= toDate(now() - INTERVAL 1 DAY, timezone()) AND event_time > now() - INTERVAL 1 DAY AND event_time <= now()\nGROUP BY hostname, time\nORDER BY hostname, time\nLIMIT 100000"
             }
           ]
         },
@@ -2876,7 +2995,7 @@
               "file": "queries.onprem/system.mutations.sql",
               "applies_from": "22.8.0.0",
               "applies_before": "24.1.1.0",
-              "sha256": "3bd10e788bbb35072dbd8e0b25763d52779fcf75fd384ad68ab8d1d7997be5aa",
+              "sha256": "ef8a82f25586da13413687fb09a49058ab110ccdd7ac607e2cd9d7b36e8b948c",
               "tier": "essential",
               "tables": [
                 "system.mutations"
@@ -2909,14 +3028,22 @@
                 {
                   "name": "parts_to_do",
                   "class": "metadata"
+                },
+                {
+                  "name": "is_done",
+                  "class": "metadata"
+                },
+                {
+                  "name": "latest_fail_reason",
+                  "class": "free_text"
                 }
               ],
-              "sql": "-- tier: essential\nSELECT \n  database,\n  table,\n  mutation_id,\n  command,\n  create_time,\n  parts_to_do_names,\n  parts_to_do\nFROM system.mutations"
+              "sql": "-- tier: essential\nSELECT \n  database,\n  table,\n  mutation_id,\n  command,\n  create_time,\n  parts_to_do_names,\n  parts_to_do,\n  is_done,\n  latest_fail_reason\nFROM system.mutations"
             },
             {
               "file": "queries.onprem/24.1.1.0/system.mutations.sql",
               "applies_from": "24.1.1.0",
-              "sha256": "cbb321cef72c81a7ed5fa9ed25c9e8bd3236991cfb0bfbff692a63c9c49827c1",
+              "sha256": "c072ad3dd46e3c70b6c94f68d94b88a62c5a27b75bd22524ae7cea1a16ef942b",
               "tier": "essential",
               "tables": [
                 "system.mutations"
@@ -2949,13 +3076,21 @@
                 {
                   "name": "parts_to_do",
                   "class": "metadata"
+                },
+                {
+                  "name": "is_done",
+                  "class": "metadata"
+                },
+                {
+                  "name": "latest_fail_reason",
+                  "class": "free_text"
                 },
                 {
                   "name": "is_killed",
                   "class": "metadata"
                 }
               ],
-              "sql": "-- tier: essential\n-- 24.1+ variant: adds is_killed (system.mutations gained it in 24.1); the root file is the 22.8 baseline.\nSELECT \n  database,\n  table,\n  mutation_id,\n  command,\n  create_time,\n  parts_to_do_names,\n  parts_to_do,\n  -- 24.1+: a KILL MUTATION in progress is not a stuck mutation\n  is_killed\nFROM system.mutations"
+              "sql": "-- tier: essential\n-- 24.1+ variant: adds is_killed (system.mutations gained it in 24.1); the root file is the 22.8 baseline.\nSELECT \n  database,\n  table,\n  mutation_id,\n  command,\n  create_time,\n  parts_to_do_names,\n  parts_to_do,\n  is_done,\n  latest_fail_reason,\n  -- 24.1+: a KILL MUTATION in progress is not a stuck mutation\n  is_killed\nFROM system.mutations"
             }
           ]
         },
@@ -3107,6 +3242,76 @@
                 }
               ],
               "sql": "-- tier: essential\n-- Window: 3 days. part_log records every part event (NewPart, MergeParts, DownloadPart,\n-- RemovePart …) and reaches tens of GiB per week on a busy replica; three days keep a baseline around an incident at a fraction of the scan.\nSELECT\n    toStartOfInterval(event_time, toIntervalHour(1)) AS time,\n    event_type,\n    merge_reason,\n    partition_id,\n    hostname,\n    concat(database, '.', table) AS table_name,\n    error,\n    any(pl.exception) AS exception,\n    uniqExact(pl.exception) AS distinct_exceptions,\n    sum(peak_memory_usage) AS peak_memory_usage,\n    sum(duration_ms) AS duration_ms,\n    sum(size_in_bytes) AS size_in_bytes,\n    count() as count\nFROM system.part_log AS pl\n-- part_name is deliberately NOT collected at all, in either form.\n--\n-- As a GROUP BY key it is fatal: it is unique per part, so keying on it turns\n-- this \"aggregate\" into a row-for-row copy of system.part_log (868 rows for\n-- 868 events on a toy dataset; millions over 7 days of production). That is\n-- the regression this file exists to avoid, so do not add it back as a key.\n--\n-- Sampled with any(part_name) it is merely useless: one arbitrary part out of\n-- however many the group covers, with nothing to say why that one was picked.\n-- It is not a handle you can troubleshoot from. The useful grain is\n-- bucket x table x event_type x merge_reason x partition x error, and\n-- partition_id is the identifier to follow up on.\n-- distinct_exceptions is the denominator for any(exception). Because the\n-- error code IS a group key, every row in a group shares it, so the sampled\n-- message is representative rather than arbitrary — but the text still varies\n-- with whatever identifier it embeds, and one message cannot say whether it\n-- stands for 1 failure or 400 identical ones. uniqExact gives that in a single\n-- integer, with no extra rows: 40 events / 1 distinct message is one recurring\n-- fault, 40 / 40 is forty different ones that happen to share a code.\n--\n-- any()/uniqExact() read the column through the `pl.` table alias on purpose.\n-- `any(exception) AS exception` puts `exception` in the query's alias scope,\n-- and aliases are global, so a bare `uniqExact(exception)` resolves to that\n-- aggregate rather than the column and the server rejects the query outright:\n-- \"Aggregate function any(exception) AS exception is found inside another\n-- aggregate function\" (ILLEGAL_AGGREGATION 184, hit on 26.7). Reordering the\n-- projection does not help. Qualifying sidesteps the alias entirely; verified\n-- on 22.8.21.38, 23.7.5.30 and 26.7.5.10.\n--\n-- Deliberately NOT a group key. Verified on 26.7: 8 UNKNOWN_DATABASE events\n-- produced 8 distinct messages (each names its own database), and grouping on\n-- the text turned 13 aggregated events into 13 rows — a row-for-row copy of\n-- the source, the same trap part_name had.\nWHERE (event_time > now() - INTERVAL 3 DAY AND event_time <= now())\nGROUP BY ALL"
+            }
+          ]
+        },
+        {
+          "name": "system.part_log_lag_tables_by_minute",
+          "variants": [
+            {
+              "file": "queries.onprem/system.part_log_lag_tables_by_minute.sql",
+              "applies_from": "22.8.0.0",
+              "sha256": "206b244004aa6463eef89446dc654671e7deb6c12b04d037f76ad2e897ca134f",
+              "tier": "full",
+              "tables": [
+                "system.part_log"
+              ],
+              "output_columns": [
+                {
+                  "name": "time",
+                  "expr": "toStartOfMinute(event_time)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "hostname",
+                  "expr": "hostName()",
+                  "class": "identifier"
+                },
+                {
+                  "name": "database",
+                  "class": "identifier"
+                },
+                {
+                  "name": "table",
+                  "class": "identifier"
+                },
+                {
+                  "name": "new_parts",
+                  "expr": "countIf(event_type = 'NewPart')",
+                  "class": "metadata"
+                },
+                {
+                  "name": "downloaded_parts",
+                  "expr": "countIf(event_type = 'DownloadPart')",
+                  "class": "metadata"
+                },
+                {
+                  "name": "failed_downloads",
+                  "expr": "countIf(event_type = 'DownloadPart' AND error != 0)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "merged_parts",
+                  "expr": "countIf(event_type IN ('MergeParts', 'MutatePart'))",
+                  "class": "metadata"
+                },
+                {
+                  "name": "download_ms",
+                  "expr": "sumIf(duration_ms, event_type = 'DownloadPart')",
+                  "class": "metadata"
+                },
+                {
+                  "name": "new_bytes",
+                  "expr": "sumIf(size_in_bytes, event_type = 'NewPart')",
+                  "class": "metadata"
+                },
+                {
+                  "name": "downloaded_bytes",
+                  "expr": "sumIf(size_in_bytes, event_type = 'DownloadPart')",
+                  "class": "metadata"
+                }
+              ],
+              "sql": "-- needs: lag_scope\n-- Parts created, downloaded and merged per host, table and minute, for the\n-- chosen tables only. A replica that stops picking up new parts shows\n-- minutes with no downloads while other replicas keep creating parts,\n-- followed by a burst. Only minutes with activity produce a row.\n-- Window: 6 h by default (-from/-to override). Rows: ≤ 20 tables ×\n-- active minutes, capped at 200 000.\nSELECT\n    toStartOfMinute(event_time)                              AS time,\n    hostName()                                               AS hostname,\n    database,\n    table,\n    countIf(event_type = 'NewPart')                          AS new_parts,\n    countIf(event_type = 'DownloadPart')                     AS downloaded_parts,\n    countIf(event_type = 'DownloadPart' AND error != 0)      AS failed_downloads,\n    countIf(event_type IN ('MergeParts', 'MutatePart'))      AS merged_parts,\n    sumIf(duration_ms, event_type = 'DownloadPart')          AS download_ms,\n    sumIf(size_in_bytes, event_type = 'NewPart')             AS new_bytes,\n    sumIf(size_in_bytes, event_type = 'DownloadPart')        AS downloaded_bytes\nFROM system.part_log\nWHERE event_date >= toDate(now() - INTERVAL 6 HOUR, timezone()) AND event_date <= toDate(now(), timezone())\n  AND event_time > now() - INTERVAL 6 HOUR AND event_time <= now()\n  AND {lag_scope}\nGROUP BY time, hostname, database, table\nORDER BY time, hostname, database, table\nLIMIT 200000"
             }
           ]
         },
@@ -3491,6 +3696,62 @@
                 }
               ],
               "sql": "-- tier: essential\nSELECT \n  user,\n  address,\n  elapsed,\n  read_rows,\n  read_bytes,\n  total_rows_approx,\n  memory_usage,\n  query_id,\n  is_cancelled,\n  is_all_data_sent\nFROM system.processes"
+            }
+          ]
+        },
+        {
+          "name": "system.query_log_by_host_10m_1_day",
+          "variants": [
+            {
+              "file": "queries.onprem/system.query_log_by_host_10m_1_day.sql",
+              "applies_from": "22.8.0.0",
+              "sha256": "ef2dff37751118fd743cd7821f0feac45a94167a5a91104f36e255b08bd7e46f",
+              "tier": "essential",
+              "tables": [
+                "system.query_log"
+              ],
+              "output_columns": [
+                {
+                  "name": "time",
+                  "expr": "toStartOfTenMinutes(event_time)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "hostname",
+                  "expr": "hostName()",
+                  "class": "identifier"
+                },
+                {
+                  "name": "query_kind",
+                  "class": "metadata"
+                },
+                {
+                  "name": "queries",
+                  "expr": "count()",
+                  "class": "metadata"
+                },
+                {
+                  "name": "failed",
+                  "expr": "countIf(exception_code != 0)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "written_rows",
+                  "expr": "sum(written_rows)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "written_bytes",
+                  "expr": "sum(written_bytes)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "query_duration_ms",
+                  "expr": "sum(query_duration_ms)",
+                  "class": "metadata"
+                }
+              ],
+              "sql": "-- tier: essential\n-- Queries per host, 10 minutes and query kind over the last day: count,\n-- failures, rows and bytes written, time spent. query_log_by_hour_7_days is\n-- cluster-wide per hour; this places an insert surge or a failure burst on\n-- one replica. All kinds are kept (a filter on the kind names would put\n-- DDL words in a string literal, which the query check refuses).\n-- Rows: 144 × kinds (about ten).\nSELECT\n    toStartOfTenMinutes(event_time)     AS time,\n    hostName()                          AS hostname,\n    query_kind,\n    count()                             AS queries,\n    countIf(exception_code != 0)        AS failed,\n    sum(written_rows)                   AS written_rows,\n    sum(written_bytes)                  AS written_bytes,\n    sum(query_duration_ms)              AS query_duration_ms\nFROM system.query_log\nWHERE event_date >= toDate(now() - INTERVAL 1 DAY, timezone()) AND event_date <= toDate(now(), timezone())\n  AND event_time > now() - INTERVAL 1 DAY AND event_time <= now()\n  AND type != 'QueryStart'\nGROUP BY time, hostname, query_kind\nORDER BY time, hostname, query_kind\nLIMIT 100000"
             }
           ]
         },
@@ -5018,6 +5279,56 @@
           ]
         },
         {
+          "name": "system.text_log_by_template_1_day",
+          "variants": [
+            {
+              "file": "queries.onprem/23.3.1.0/system.text_log_by_template_1_day.sql",
+              "applies_from": "23.3.1.0",
+              "sha256": "d95222a5748f29b4f94ac82bf49041f42d7f9bd9a32ca27f4004f1419c87a0fa",
+              "tier": "essential",
+              "tables": [
+                "system.text_log"
+              ],
+              "output_columns": [
+                {
+                  "name": "time",
+                  "expr": "toStartOfHour(event_time)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "hostname",
+                  "expr": "hostName()",
+                  "class": "identifier"
+                },
+                {
+                  "name": "level",
+                  "class": "metadata"
+                },
+                {
+                  "name": "logger_class",
+                  "expr": "multiIf(match(logger_name, '\\\\)\\\\(([A-Za-z]+)\\\\)$'), extract(logger_name, '\\\\)\\\\(([A-Za-z]+)\\\\)$'), match(logger_name, '^[A-Za-z0-9_:/]+ ?\\\\(.*\\\\)$'), extract(logger_name, '^([A-Za-z0-9_:/]+) ?\\\\('), match(logger_name, ' \\\\(([A-Za-z]+)\\\\)$'), extract(logger_name, ' \\\\(([A-Za-z]+)\\\\)$'), logger_name)",
+                  "class": "free_text"
+                },
+                {
+                  "name": "message_format_string",
+                  "class": "metadata"
+                },
+                {
+                  "name": "count",
+                  "expr": "count()",
+                  "class": "metadata"
+                },
+                {
+                  "name": "example",
+                  "expr": "anyLast(leftUTF8(message, 300))",
+                  "class": "free_text"
+                }
+              ],
+              "sql": "-- tier: essential\n-- message_format_string is 23.1+; no root file (floor 22.8).\n-- Warning-and-worse log volume per hour, host, level, logger class and\n-- message template over the last day, with one example. text_log_histogram\n-- groups by logger class only; the template says WHICH error, so e.g. a\n-- Keeper \"node doesn't exist\" for dropped tables and a session expiry are\n-- counted apart. At most 300 rows per hour, the largest groups first.\nSELECT\n    toStartOfHour(event_time)                                                  AS time,\n    hostName()                                                                 AS hostname,\n    level,\n    multiIf(match(logger_name, '\\\\)\\\\(([A-Za-z]+)\\\\)$'),           extract(logger_name, '\\\\)\\\\(([A-Za-z]+)\\\\)$'),\n            match(logger_name, '^[A-Za-z0-9_:/]+ ?\\\\(.*\\\\)$'),       extract(logger_name, '^([A-Za-z0-9_:/]+) ?\\\\('),\n            match(logger_name, ' \\\\(([A-Za-z]+)\\\\)$'),              extract(logger_name, ' \\\\(([A-Za-z]+)\\\\)$'),\n            logger_name)                                               AS logger_class,\n    message_format_string,\n    count()                                                                    AS count,\n    anyLast(leftUTF8(message, 300))                                            AS example\nFROM system.text_log\nWHERE event_date >= toDate(now() - INTERVAL 1 DAY, timezone()) AND event_date <= toDate(now(), timezone())\n  AND event_time > now() - INTERVAL 1 DAY AND event_time <= now()\n  AND level IN ('Warning', 'Error', 'Critical', 'Fatal')\nGROUP BY time, hostname, level, logger_class, message_format_string\nORDER BY time, count DESC\nLIMIT 300 BY time\nLIMIT 10000"
+            }
+          ]
+        },
+        {
           "name": "system.text_log_histogram_1_day",
           "variants": [
             {
@@ -5102,6 +5413,66 @@
                 }
               ],
               "sql": "-- tier: essential\n-- Keeper session markers per hour, all levels, over the last day: when did the\n-- session expire, when was it finalized, when did the server reconnect and to\n-- which Keeper host (the example keeps the \"Connected to ZooKeeper at host:port\"\n-- line). These lines are Information/Debug level, so the Warning-and-worse\n-- text_log slice never contains them. Pairs with metric_log ZooKeeper counters\n-- (health-checks HC-3.8, the Keeper health test).\nSELECT\n    toStartOfHour(event_time)          AS time,\n    multiIf(message LIKE '%Session expired%',                      'session_expired',\n            message LIKE '%Finalizing session%',                   'session_finalized',\n            message LIKE '%Connected to ZooKeeper%',               'connected',\n            message LIKE '%Trying to establish a new connection%', 'reconnecting',\n            message LIKE '%Connection loss%',                      'connection_loss',\n            message LIKE '%Operation timeout%',                    'operation_timeout',\n            'other_keeper') AS marker,\n    count()                            AS count,\n    min(event_time)                    AS first_seen,\n    max(event_time)                    AS last_seen,\n    anyLast(leftUTF8(message, 200))    AS example\nFROM system.text_log\nWHERE event_date >= toDate(now() - INTERVAL 1 DAY, timezone()) AND event_date <= toDate(now(), timezone())\n  AND event_time > now() - INTERVAL 1 DAY AND event_time <= now()\n  AND (logger_name LIKE 'ZooKeeperClient%' OR logger_name LIKE '%ZooKeeper%' OR logger_name LIKE '%Keeper%'\n       OR message LIKE '%Session expired%' OR message LIKE '%Finalizing session%'\n       OR message LIKE '%Connected to ZooKeeper%' OR message LIKE '%Trying to establish a new connection%'\n       OR message LIKE '%Coordination::Exception%')\nGROUP BY time, marker\nORDER BY time, count DESC\nLIMIT 5000"
+            }
+          ]
+        },
+        {
+          "name": "system.text_log_lag_tables_messages",
+          "variants": [
+            {
+              "file": "queries.onprem/23.3.1.0/system.text_log_lag_tables_messages.sql",
+              "applies_from": "23.3.1.0",
+              "sha256": "6a547cdd118c0394afd8d6c9fbdc9c9da362a07febcfacd289b8142a7a28fa93",
+              "tier": "full",
+              "tables": [
+                "system.text_log"
+              ],
+              "output_columns": [
+                {
+                  "name": "time",
+                  "expr": "toStartOfHour(event_time)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "hostname",
+                  "expr": "hostName()",
+                  "class": "identifier"
+                },
+                {
+                  "name": "database",
+                  "expr": "replaceRegexpAll(concat(lg[1], lg[2]), '\\\\\\\\(.)', '\\\\1')",
+                  "class": "identifier"
+                },
+                {
+                  "name": "table",
+                  "expr": "replaceRegexpAll(concat(lg[3], lg[4]), '\\\\\\\\(.)', '\\\\1')",
+                  "class": "identifier"
+                },
+                {
+                  "name": "logger_class",
+                  "expr": "multiIf(match(logger_name, '\\\\)\\\\(([A-Za-z]+)\\\\)$'), extract(logger_name, '\\\\)\\\\(([A-Za-z]+)\\\\)$'), match(logger_name, ' \\\\(([A-Za-z]+)\\\\)$'), extract(logger_name, ' \\\\(([A-Za-z]+)\\\\)$'), '')",
+                  "class": "free_text"
+                },
+                {
+                  "name": "level",
+                  "class": "metadata"
+                },
+                {
+                  "name": "message_format_string",
+                  "class": "metadata"
+                },
+                {
+                  "name": "count",
+                  "expr": "count()",
+                  "class": "metadata"
+                },
+                {
+                  "name": "example",
+                  "expr": "anyLast(leftUTF8(message, 300))",
+                  "class": "free_text"
+                }
+              ],
+              "sql": "-- needs: lag_scope\n-- message_format_string is 23.1+; no root file (floor 22.8).\n-- Log messages of the chosen tables by template, per host, hour, level and\n-- logger class, Debug and above: which step of part discovery, fetching or\n-- Keeper access the table's own loggers report, and how often. One example\n-- line per group. message_format_string groups messages that differ only in\n-- their values. The logger-name prefilter (a startsWith per chosen table, on\n-- the LowCardinality logger_name) runs before the per-row extraction.\n-- Window: 6 h by default. Rows capped at 20 000.\n-- Table loggers are named backQuoteIfNeed(db).backQuoteIfNeed(table), so\n-- either part may be backquoted (the same parsing as the lag signal).\nWITH extractGroups(logger_name, '^(?:`((?:[^`\\\\\\\\]|\\\\\\\\.)*)`|([^.\\\\s`]+))\\\\.(?:`((?:[^`\\\\\\\\]|\\\\\\\\.)*)`|([^\\\\s`]+)) ') AS lg\nSELECT\n    toStartOfHour(event_time)                                                  AS time,\n    hostName()                                                                 AS hostname,\n    replaceRegexpAll(concat(lg[1], lg[2]), '\\\\\\\\(.)', '\\\\1')                 AS database,\n    replaceRegexpAll(concat(lg[3], lg[4]), '\\\\\\\\(.)', '\\\\1')                 AS table,\n    multiIf(match(logger_name, '\\\\)\\\\(([A-Za-z]+)\\\\)$'), extract(logger_name, '\\\\)\\\\(([A-Za-z]+)\\\\)$'),\n            match(logger_name, ' \\\\(([A-Za-z]+)\\\\)$'),   extract(logger_name, ' \\\\(([A-Za-z]+)\\\\)$'),\n            '')                                                                AS logger_class,\n    level,\n    message_format_string,\n    count()                                                                    AS count,\n    anyLast(leftUTF8(message, 300))                                            AS example\nFROM system.text_log\nWHERE event_date >= toDate(now() - INTERVAL 6 HOUR, timezone()) AND event_date <= toDate(now(), timezone())\n  AND event_time > now() - INTERVAL 6 HOUR AND event_time <= now()\n  AND level IN ('Fatal', 'Critical', 'Error', 'Warning', 'Notice', 'Information', 'Debug')\n  AND {lag_scope_loggers}\n  AND {lag_scope}\nGROUP BY time, hostname, database, table, logger_class, level, message_format_string\nORDER BY time, count DESC\nLIMIT 20000"
             }
           ]
         },
@@ -5408,6 +5779,7 @@
         {
           "table": "system.* matching '^asynchronous_metric_log$'",
           "collectors": [
+            "system.asynchronous_metric_log_lag_by_minute_1_day",
             "system.asynchronous_metric_log_replication_3_days"
           ]
         },
@@ -5442,7 +5814,14 @@
           "collectors": [
             "system.aggregated_zookeeper_log_by_hour_2_days",
             "system.aggregated_zookeeper_log_by_minute_1_day",
+            "system.aggregated_zookeeper_log_lag_tables",
             "system.aggregated_zookeeper_log_paths_1_day"
+          ]
+        },
+        {
+          "table": "system.asynchronous_metric_log",
+          "collectors": [
+            "system.part_log_propagation_lag_tables"
           ]
         },
         {
@@ -5555,6 +5934,12 @@
           ]
         },
         {
+          "table": "system.metric_log",
+          "collectors": [
+            "system.metric_log_smt_discovery_1_day"
+          ]
+        },
+        {
           "table": "system.metrics",
           "collectors": [
             "system.metrics"
@@ -5569,13 +5954,16 @@
         {
           "table": "system.one",
           "collectors": [
-            "system.replicas_answered"
+            "system.replicas_answered",
+            "system.version_by_host"
           ]
         },
         {
           "table": "system.part_log",
           "collectors": [
-            "system.part_log_3_days"
+            "system.part_log_3_days",
+            "system.part_log_lag_tables_by_minute",
+            "system.part_log_propagation_lag_tables"
           ]
         },
         {
@@ -5585,7 +5973,8 @@
             "system.parts_by_partition",
             "system.parts_by_table",
             "system.parts_max_block_by_replica",
-            "system.parts_max_block_recent"
+            "system.parts_max_block_recent",
+            "system.virtual_parts_vs_parts_lag_tables"
           ]
         },
         {
@@ -5597,6 +5986,7 @@
         {
           "table": "system.query_log",
           "collectors": [
+            "system.query_log_by_host_10m_1_day",
             "system.query_log_by_hour_7_days",
             "system.query_log_by_pattern_7_days",
             "system.query_log_details_7_days",
@@ -5606,8 +5996,11 @@
         {
           "table": "system.replicas",
           "collectors": [
+            "system.aggregated_zookeeper_log_lag_tables",
             "system.replicas",
-            "system.replicas_problem_tables"
+            "system.replicas_problem_tables",
+            "system.replicas_smt_lag_tables",
+            "system.replicas_smt_state"
           ]
         },
         {
@@ -5635,6 +6028,18 @@
           ]
         },
         {
+          "table": "system.shared_merge_tree_condemned_parts",
+          "collectors": [
+            "system.smt_outdated_condemned_lag_tables"
+          ]
+        },
+        {
+          "table": "system.shared_merge_tree_outdated_parts",
+          "collectors": [
+            "system.smt_outdated_condemned_lag_tables"
+          ]
+        },
+        {
           "table": "system.stack_trace",
           "collectors": [
             "system.stack_trace"
@@ -5657,14 +6062,22 @@
           "table": "system.text_log",
           "collectors": [
             "system.text_log",
+            "system.text_log_by_template_1_day",
             "system.text_log_histogram_1_day",
-            "system.text_log_keeper_1_day"
+            "system.text_log_keeper_1_day",
+            "system.text_log_lag_tables_messages"
           ]
         },
         {
           "table": "system.view_refreshes",
           "collectors": [
             "system.view_refreshes"
+          ]
+        },
+        {
+          "table": "system.virtual_parts",
+          "collectors": [
+            "system.virtual_parts_vs_parts_lag_tables"
           ]
         },
         {
@@ -5812,6 +6225,71 @@
           ]
         },
         {
+          "name": "system.aggregated_zookeeper_log_lag_tables",
+          "variants": [
+            {
+              "file": "queries.cloud/26.3.1.0/system.aggregated_zookeeper_log_lag_tables.sql",
+              "applies_from": "26.3.1.0",
+              "sha256": "8ca519c869251a6dbf56c2e43da58c069badd790b6793a3326b4a217378624bd",
+              "tier": "full",
+              "tables": [
+                "system.aggregated_zookeeper_log",
+                "system.replicas"
+              ],
+              "output_columns": [
+                {
+                  "name": "time",
+                  "expr": "toStartOfFiveMinutes(event_time)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "hostname",
+                  "class": "identifier"
+                },
+                {
+                  "name": "table_name",
+                  "expr": "tupleElement(arrayFirst(p -> startsWith(concat(parent_path, '/'), concat(p.2, '/')), paths), 1)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "component",
+                  "class": "identifier"
+                },
+                {
+                  "name": "operation",
+                  "class": "metadata"
+                },
+                {
+                  "name": "ops",
+                  "expr": "sumIf(count, is_subrequest = 0)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "in_multi",
+                  "expr": "sumIf(count, is_subrequest = 1)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "avg_latency_us",
+                  "expr": "round(sumIf(average_latency * count, is_subrequest = 0) / nullIf(ops, 0))",
+                  "class": "metadata"
+                },
+                {
+                  "name": "worst_group_latency_us",
+                  "expr": "maxIf(average_latency, is_subrequest = 0)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "failed",
+                  "expr": "sum(arraySum(mapValues(mapFilter((code, n) -> code != 'ZOK', errors))))",
+                  "class": "metadata"
+                }
+              ],
+              "sql": "-- needs: lag_scope\n-- Keeper requests under the chosen tables' Keeper paths, per host, table,\n-- 5 minutes, ClickHouse component and operation (26.3+:\n-- aggregated_zookeeper_log with component and is_subrequest). Answers \"did\n-- this table's Keeper reads or notifications stall on one replica\".\n-- Paths come from system.replicas.zookeeper_path on the replica running the\n-- query (a static column — no Keeper read); a row is kept when its\n-- parent_path is the table path or below it (compared with a trailing '/',\n-- so /t does not match /t2). ops = standalone requests, in_multi = inside\n-- Multi; latency weighted, standalone only; failed = non-ZOK answers.\n-- Window: 6 h by default. Rows capped at 200 000.\nWITH\n(\n    SELECT groupArray((concat(database, '.', table), zookeeper_path))\n    FROM system.replicas\n    WHERE {lag_scope}\n) AS paths\nSELECT\n    toStartOfFiveMinutes(event_time)                                                AS time,\n    hostname,\n    tupleElement(arrayFirst(p -> startsWith(concat(parent_path, '/'), concat(p.2, '/')), paths), 1) AS table_name,\n    component,\n    operation,\n    sumIf(count, is_subrequest = 0)                                                 AS ops,\n    sumIf(count, is_subrequest = 1)                                                 AS in_multi,\n    round(sumIf(average_latency * count, is_subrequest = 0) / nullIf(ops, 0))       AS avg_latency_us,\n    maxIf(average_latency, is_subrequest = 0)                                       AS worst_group_latency_us,\n    sum(arraySum(mapValues(mapFilter((code, n) -> code != 'ZOK', errors))))         AS failed\nFROM clusterAllReplicas(default, system.aggregated_zookeeper_log)\nWHERE event_date >= toDate(now() - INTERVAL 6 HOUR, timezone()) AND event_date <= toDate(now(), timezone())\n  AND event_time > now() - INTERVAL 6 HOUR AND event_time <= now()\n  AND arrayExists(p -> startsWith(concat(parent_path, '/'), concat(p.2, '/')), paths)\nGROUP BY time, hostname, table_name, component, operation\nORDER BY time, hostname, table_name, ops + in_multi DESC\nLIMIT 200000"
+            }
+          ]
+        },
+        {
           "name": "system.aggregated_zookeeper_log_paths_1_day",
           "variants": [
             {
@@ -5924,6 +6402,53 @@
                 }
               ],
               "sql": "SELECT\n    toStartOfHour(event_time)           AS time,\n    database,\n    table,\n    status,\n    count()                             AS flushes,\n    sum(rows)                           AS total_rows,\n    sum(bytes)                          AS total_bytes,\n    round(avg((toFloat64(flush_time_microseconds) - toFloat64(event_time_microseconds)) * 1000), 0)            AS avg_flush_ms,\n    round(quantile(0.9)((toFloat64(flush_time_microseconds) - toFloat64(event_time_microseconds)) * 1000), 0)  AS p90_flush_ms\nFROM clusterAllReplicas(default, merge(system, '^asynchronous_insert_log'))\nWHERE event_time > now() - INTERVAL 7 DAY AND event_time <= now()\nGROUP BY ALL\nORDER BY time, database, table"
+            }
+          ]
+        },
+        {
+          "name": "system.asynchronous_metric_log_lag_by_minute_1_day",
+          "variants": [
+            {
+              "file": "queries.cloud/system.asynchronous_metric_log_lag_by_minute_1_day.sql",
+              "applies_from": "22.8.0.0",
+              "sha256": "e254210d248112e50eab7b16e5627a8f0bf0f0b34d96a69c3c96ef1068cf8e87",
+              "tier": "essential",
+              "tables": [
+                "system.* matching '^asynchronous_metric_log$'"
+              ],
+              "output_columns": [
+                {
+                  "name": "hostname",
+                  "expr": "hostName()",
+                  "class": "identifier"
+                },
+                {
+                  "name": "time",
+                  "expr": "toStartOfMinute(event_time)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "max_absolute_delay_s",
+                  "expr": "maxIf(value, metric = 'ReplicasMaxAbsoluteDelay')",
+                  "class": "metadata"
+                },
+                {
+                  "name": "max_queue_size",
+                  "expr": "maxIf(value, metric = 'ReplicasMaxQueueSize')",
+                  "class": "metadata"
+                },
+                {
+                  "name": "max_inserts_in_queue",
+                  "expr": "maxIf(value, metric = 'ReplicasMaxInsertsInQueue')",
+                  "class": "metadata"
+                },
+                {
+                  "name": "max_merges_in_queue",
+                  "expr": "maxIf(value, metric = 'ReplicasMaxMergesInQueue')",
+                  "class": "metadata"
+                }
+              ],
+              "sql": "-- tier: essential\n-- Replication lag per host per minute over the last day: the max of the\n-- server's own Replicas* gauges (asynchronous_metric_log, one sample per\n-- update interval). asynchronous_metric_log_replication_3_days has the same\n-- series per hour; a lag that moves between replicas within an hour (one\n-- node at 58 min, then 20, then another node at 58) only shows at this\n-- grain. Restart artefact: in the minutes around a server restart\n-- ReplicasMaxAbsoluteDelay can read ~1.7e7 s (an unset timestamp), not lag —\n-- compare with system.asynchronous_metrics Uptime per host.\n-- metric is the table's primary-key prefix, so only these four series are\n-- read. Rows: hosts × 1 440.\nSELECT\n    hostName()                                             AS hostname,\n    toStartOfMinute(event_time)                            AS time,\n    maxIf(value, metric = 'ReplicasMaxAbsoluteDelay')      AS max_absolute_delay_s,\n    maxIf(value, metric = 'ReplicasMaxQueueSize')          AS max_queue_size,\n    maxIf(value, metric = 'ReplicasMaxInsertsInQueue')     AS max_inserts_in_queue,\n    maxIf(value, metric = 'ReplicasMaxMergesInQueue')      AS max_merges_in_queue\nFROM clusterAllReplicas(default, merge(system, '^asynchronous_metric_log$'))\nWHERE metric IN ('ReplicasMaxAbsoluteDelay', 'ReplicasMaxQueueSize', 'ReplicasMaxInsertsInQueue', 'ReplicasMaxMergesInQueue')\n  AND event_date >= toDate(now() - INTERVAL 1 DAY, timezone()) AND event_time > now() - INTERVAL 1 DAY AND event_time <= now()\nGROUP BY hostname, time\nORDER BY hostname, time\nLIMIT 100000"
             }
           ]
         },
@@ -7562,12 +8087,17 @@
             {
               "file": "queries.cloud/system.merges.sql",
               "applies_from": "22.8.0.0",
-              "sha256": "4e4513f4a6d406e5ecdde4e1f28f4cee5051f3267aa16a074fcb43037dbf73e3",
+              "sha256": "f1e942f82442ecbe968a5ffb38dd8f287fb60ddbb973d26af6333e309c1be017",
               "tier": "essential",
               "tables": [
                 "system.merges"
               ],
               "output_columns": [
+                {
+                  "name": "hostname",
+                  "expr": "hostName()",
+                  "class": "identifier"
+                },
                 {
                   "name": "database",
                   "class": "identifier"
@@ -7637,7 +8167,7 @@
                   "class": "metadata"
                 }
               ],
-              "sql": "-- tier: essential\nSELECT \n  database,\n  table,\n  elapsed,\n  progress,\n  num_parts,\n  result_part_name,\n  is_mutation,\n  total_size_bytes_compressed,\n  total_size_marks,\n  bytes_read_uncompressed,\n  rows_read,\n  bytes_written_uncompressed,\n  rows_written,\n  memory_usage,\n  thread_id,\n  merge_type,\n  merge_algorithm\nFROM clusterAllReplicas(default, system.merges)"
+              "sql": "-- tier: essential\nSELECT\n  hostName() AS hostname,\n  database,\n  table,\n  elapsed,\n  progress,\n  num_parts,\n  result_part_name,\n  is_mutation,\n  total_size_bytes_compressed,\n  total_size_marks,\n  bytes_read_uncompressed,\n  rows_read,\n  bytes_written_uncompressed,\n  rows_written,\n  memory_usage,\n  thread_id,\n  merge_type,\n  merge_algorithm\nFROM clusterAllReplicas(default, system.merges)"
             }
           ]
         },
@@ -7902,6 +8432,253 @@
           ]
         },
         {
+          "name": "system.metric_log_smt_discovery_1_day",
+          "variants": [
+            {
+              "file": "queries.cloud/26.6.1.0/system.metric_log_smt_discovery_1_day.sql",
+              "applies_from": "26.6.1.0",
+              "sha256": "2e743359417ebfa7e50e569619892929cecbca72694daec4f5d18a66d274e053",
+              "tier": "essential",
+              "tables": [
+                "system.metric_log"
+              ],
+              "output_columns": [
+                {
+                  "name": "hostname",
+                  "expr": "hostName()",
+                  "class": "identifier"
+                },
+                {
+                  "name": "time",
+                  "expr": "toStartOfTenMinutes(event_time)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "samples",
+                  "expr": "count()",
+                  "class": "metadata"
+                },
+                {
+                  "name": "vp_updates",
+                  "expr": "sum(ProfileEvent_SharedMergeTreeVirtualPartsUpdates)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "vp_updates_from_keeper",
+                  "expr": "sum(ProfileEvent_SharedMergeTreeVirtualPartsUpdatesFromZooKeeper)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "vp_updates_from_keeper_us",
+                  "expr": "sum(ProfileEvent_SharedMergeTreeVirtualPartsUpdatesFromZooKeeperMicroseconds)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "vp_updates_from_peer",
+                  "expr": "sum(ProfileEvent_SharedMergeTreeVirtualPartsUpdatesFromPeer)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "vp_updates_from_peer_us",
+                  "expr": "sum(ProfileEvent_SharedMergeTreeVirtualPartsUpdatesFromPeerMicroseconds)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "vp_peer_not_found",
+                  "expr": "sum(ProfileEvent_SharedMergeTreeVirtualPartsUpdatesPeerNotFound)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "vp_updates_as_leader",
+                  "expr": "sum(ProfileEvent_SharedMergeTreeVirtualPartsUpdatesByLeader)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "vp_updates_for_merges_or_status",
+                  "expr": "sum(ProfileEvent_SharedMergeTreeVirtualPartsUpdatesForMergesOrStatus)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "vp_update_us",
+                  "expr": "sum(ProfileEvent_SharedMergeTreeVirtualPartsUpdateMicroseconds)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "leader_elections_won",
+                  "expr": "sum(ProfileEvent_SharedMergeTreeVirtualPartsUpdatesLeaderSuccessfulElection)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "leader_elections_lost",
+                  "expr": "sum(ProfileEvent_SharedMergeTreeVirtualPartsUpdatesLeaderFailedElection)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "leader_elections_skipped_budget",
+                  "expr": "sum(ProfileEvent_SharedMergeTreePartsUpdateLeaderElectionsSkippedByBudget)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "leader_locks_held",
+                  "expr": "max(CurrentMetric_SharedMergeTreePartsUpdateLeaderLocksHeld)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "replica_set_task_runs",
+                  "expr": "sum(ProfileEvent_SharedMergeTreeReplicaSetUpdateTaskRuns)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "replica_set_updates",
+                  "expr": "sum(ProfileEvent_SharedMergeTreeReplicaSetUpdatesFromZooKeeper)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "replica_set_updates_us",
+                  "expr": "sum(ProfileEvent_SharedMergeTreeReplicaSetUpdatesFromZooKeeperMicroseconds)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "replica_set_keeper_requests",
+                  "expr": "sum(ProfileEvent_SharedMergeTreeReplicaSetUpdatesFromZooKeeperRequests)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "fetch_attempts",
+                  "expr": "sum(ProfileEvent_SharedMergeTreeDataPartsFetchAttempt)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "fetch_from_peer",
+                  "expr": "sum(ProfileEvent_SharedMergeTreeDataPartsFetchFromPeer)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "fetch_from_peer_us",
+                  "expr": "sum(ProfileEvent_SharedMergeTreeDataPartsFetchFromPeerMicroseconds)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "fetch_from_s3",
+                  "expr": "sum(ProfileEvent_SharedMergeTreeDataPartsFetchFromS3)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "handle_fetch_us",
+                  "expr": "sum(ProfileEvent_SharedMergeTreeHandleFetchPartsMicroseconds)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "fetches_running",
+                  "expr": "max(CurrentMetric_SharedMergeTreeFetch)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "data_processing_jobs",
+                  "expr": "sum(ProfileEvent_SharedMergeTreeScheduleDataProcessingJob)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "data_processing_job_us",
+                  "expr": "sum(ProfileEvent_SharedMergeTreeScheduleDataProcessingJobMicroseconds)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "parts_killer_runs",
+                  "expr": "sum(ProfileEvent_SharedMergeTreePartsKillerRuns)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "parts_killer_parts",
+                  "expr": "sum(ProfileEvent_SharedMergeTreePartsKillerParts)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "parts_killer_us",
+                  "expr": "sum(ProfileEvent_SharedMergeTreePartsKillerPartsMicroseconds)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "outdated_parts_in_keeper",
+                  "expr": "max(CurrentMetric_SharedMergeTreeOutdatedPartsInKeeper)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "coord_running_merges",
+                  "expr": "max(CurrentMetric_CoordinatedMergesCoordinatorRunningMerges)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "coord_assigned_merges",
+                  "expr": "max(CurrentMetric_CoordinatedMergesCoordinatorAssignedMerges)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "worker_assigned_merges",
+                  "expr": "max(CurrentMetric_CoordinatedMergesWorkerAssignedMerges)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "coord_fetch_metadata_us",
+                  "expr": "sum(ProfileEvent_CoordinatedMergesMergeCoordinatorFetchMetadataMicroseconds)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "merge_assignment_request_us",
+                  "expr": "sum(ProfileEvent_CoordinatedMergesMergeAssignmentRequestMicroseconds)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "zk_transactions",
+                  "expr": "sum(ProfileEvent_ZooKeeperTransactions)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "zk_wait_us",
+                  "expr": "sum(ProfileEvent_ZooKeeperWaitMicroseconds)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "zk_hw_exceptions",
+                  "expr": "sum(ProfileEvent_ZooKeeperHardwareExceptions)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "zk_watches",
+                  "expr": "max(CurrentMetric_ZooKeeperWatch)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "zk_sessions",
+                  "expr": "max(CurrentMetric_ZooKeeperSession)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "schedule_pool_tasks",
+                  "expr": "max(CurrentMetric_BackgroundSchedulePoolTask)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "fetch_pool_tasks",
+                  "expr": "max(CurrentMetric_BackgroundFetchesPoolTask)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "merge_pool_tasks",
+                  "expr": "max(CurrentMetric_BackgroundMergesAndMutationsPoolTask)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "memory_tracking",
+                  "expr": "max(CurrentMetric_MemoryTracking)",
+                  "class": "metadata"
+                }
+              ],
+              "sql": "-- tier: essential\n-- How each replica learns about and fetches new parts, per host and 10\n-- minutes over the last day (SharedMergeTree, 26.6+; every name below was\n-- checked on 26.6). Reads to tell apart:\n--   * a replica that did not LEARN about new parts: VirtualPartsUpdates*\n--     — FromPeer (from the parts-update leader) vs FromZooKeeper, PeerNotFound\n--     (no leader to ask), UpdateMicroseconds; leader elections won / lost /\n--     SkippedByBudget, leader locks held;\n--   * a replica that learned and FETCHED slowly: DataPartsFetch* (attempts,\n--     from peer / S3), HandleFetchPartsMicroseconds, the SharedMergeTreeFetch\n--     gauge, the fetch pool;\n--   * the cost around it: replica-set updates from Keeper, the parts killer,\n--     coordinated merges, Keeper transactions / wait / hardware exceptions,\n--     watches, sessions, schedule and merge pools, memory.\n-- Current system.metric_log only: these are named columns, and a\n-- metric_log_N kept from before an upgrade may lack some — merge() would\n-- take one structure and fail. Rows: hosts × 144.\nSELECT\n    hostName()                                                                         AS hostname,\n    toStartOfTenMinutes(event_time)                                                    AS time,\n    count()                                                                            AS samples,\n    sum(ProfileEvent_SharedMergeTreeVirtualPartsUpdates)                               AS vp_updates,\n    sum(ProfileEvent_SharedMergeTreeVirtualPartsUpdatesFromZooKeeper)                  AS vp_updates_from_keeper,\n    sum(ProfileEvent_SharedMergeTreeVirtualPartsUpdatesFromZooKeeperMicroseconds)      AS vp_updates_from_keeper_us,\n    sum(ProfileEvent_SharedMergeTreeVirtualPartsUpdatesFromPeer)                       AS vp_updates_from_peer,\n    sum(ProfileEvent_SharedMergeTreeVirtualPartsUpdatesFromPeerMicroseconds)           AS vp_updates_from_peer_us,\n    sum(ProfileEvent_SharedMergeTreeVirtualPartsUpdatesPeerNotFound)                   AS vp_peer_not_found,\n    sum(ProfileEvent_SharedMergeTreeVirtualPartsUpdatesByLeader)                       AS vp_updates_as_leader,\n    sum(ProfileEvent_SharedMergeTreeVirtualPartsUpdatesForMergesOrStatus)              AS vp_updates_for_merges_or_status,\n    sum(ProfileEvent_SharedMergeTreeVirtualPartsUpdateMicroseconds)                    AS vp_update_us,\n    sum(ProfileEvent_SharedMergeTreeVirtualPartsUpdatesLeaderSuccessfulElection)       AS leader_elections_won,\n    sum(ProfileEvent_SharedMergeTreeVirtualPartsUpdatesLeaderFailedElection)           AS leader_elections_lost,\n    sum(ProfileEvent_SharedMergeTreePartsUpdateLeaderElectionsSkippedByBudget)         AS leader_elections_skipped_budget,\n    max(CurrentMetric_SharedMergeTreePartsUpdateLeaderLocksHeld)                       AS leader_locks_held,\n    sum(ProfileEvent_SharedMergeTreeReplicaSetUpdateTaskRuns)                          AS replica_set_task_runs,\n    sum(ProfileEvent_SharedMergeTreeReplicaSetUpdatesFromZooKeeper)                    AS replica_set_updates,\n    sum(ProfileEvent_SharedMergeTreeReplicaSetUpdatesFromZooKeeperMicroseconds)        AS replica_set_updates_us,\n    sum(ProfileEvent_SharedMergeTreeReplicaSetUpdatesFromZooKeeperRequests)            AS replica_set_keeper_requests,\n    sum(ProfileEvent_SharedMergeTreeDataPartsFetchAttempt)                             AS fetch_attempts,\n    sum(ProfileEvent_SharedMergeTreeDataPartsFetchFromPeer)                            AS fetch_from_peer,\n    sum(ProfileEvent_SharedMergeTreeDataPartsFetchFromPeerMicroseconds)                AS fetch_from_peer_us,\n    sum(ProfileEvent_SharedMergeTreeDataPartsFetchFromS3)                              AS fetch_from_s3,\n    sum(ProfileEvent_SharedMergeTreeHandleFetchPartsMicroseconds)                      AS handle_fetch_us,\n    max(CurrentMetric_SharedMergeTreeFetch)                                            AS fetches_running,\n    sum(ProfileEvent_SharedMergeTreeScheduleDataProcessingJob)                         AS data_processing_jobs,\n    sum(ProfileEvent_SharedMergeTreeScheduleDataProcessingJobMicroseconds)             AS data_processing_job_us,\n    sum(ProfileEvent_SharedMergeTreePartsKillerRuns)                                   AS parts_killer_runs,\n    sum(ProfileEvent_SharedMergeTreePartsKillerParts)                                  AS parts_killer_parts,\n    sum(ProfileEvent_SharedMergeTreePartsKillerPartsMicroseconds)                      AS parts_killer_us,\n    max(CurrentMetric_SharedMergeTreeOutdatedPartsInKeeper)                            AS outdated_parts_in_keeper,\n    max(CurrentMetric_CoordinatedMergesCoordinatorRunningMerges)                       AS coord_running_merges,\n    max(CurrentMetric_CoordinatedMergesCoordinatorAssignedMerges)                      AS coord_assigned_merges,\n    max(CurrentMetric_CoordinatedMergesWorkerAssignedMerges)                           AS worker_assigned_merges,\n    sum(ProfileEvent_CoordinatedMergesMergeCoordinatorFetchMetadataMicroseconds)       AS coord_fetch_metadata_us,\n    sum(ProfileEvent_CoordinatedMergesMergeAssignmentRequestMicroseconds)              AS merge_assignment_request_us,\n    sum(ProfileEvent_ZooKeeperTransactions)                                            AS zk_transactions,\n    sum(ProfileEvent_ZooKeeperWaitMicroseconds)                                        AS zk_wait_us,\n    sum(ProfileEvent_ZooKeeperHardwareExceptions)                                      AS zk_hw_exceptions,\n    max(CurrentMetric_ZooKeeperWatch)                                                  AS zk_watches,\n    max(CurrentMetric_ZooKeeperSession)                                                AS zk_sessions,\n    max(CurrentMetric_BackgroundSchedulePoolTask)                                      AS schedule_pool_tasks,\n    max(CurrentMetric_BackgroundFetchesPoolTask)                                       AS fetch_pool_tasks,\n    max(CurrentMetric_BackgroundMergesAndMutationsPoolTask)                            AS merge_pool_tasks,\n    max(CurrentMetric_MemoryTracking)                                                  AS memory_tracking\nFROM clusterAllReplicas(default, system.metric_log)\nWHERE event_date >= toDate(now() - INTERVAL 1 DAY, timezone()) AND event_date <= toDate(now(), timezone())\n  AND event_time > now() - INTERVAL 1 DAY AND event_time <= now()\nGROUP BY hostname, time\nORDER BY hostname, time\nLIMIT 20000"
+            }
+          ]
+        },
+        {
           "name": "system.metrics",
           "variants": [
             {
@@ -7937,7 +8714,7 @@
             {
               "file": "queries.cloud/system.mutations.sql",
               "applies_from": "22.8.0.0",
-              "sha256": "7dc4d74e33a64b297a346da97f8a3eb03d9001600a4c20d27ca38ab91162da7a",
+              "sha256": "295a6d8dd4ff10d98d09f2b9bfbb871432c9843a4e0dae012c9a29b1a395fdd9",
               "tier": "essential",
               "tables": [
                 "system.mutations"
@@ -7972,11 +8749,19 @@
                   "class": "metadata"
                 },
                 {
+                  "name": "is_done",
+                  "class": "metadata"
+                },
+                {
+                  "name": "latest_fail_reason",
+                  "class": "free_text"
+                },
+                {
                   "name": "is_killed",
                   "class": "metadata"
                 }
               ],
-              "sql": "-- tier: essential\nSELECT \n  database,\n  table,\n  mutation_id,\n  command,\n  create_time,\n  parts_to_do_names,\n  parts_to_do,\n  is_killed\nFROM clusterAllReplicas(default, system.mutations)"
+              "sql": "-- tier: essential\nSELECT \n  database,\n  table,\n  mutation_id,\n  command,\n  create_time,\n  parts_to_do_names,\n  parts_to_do,\n  is_done,\n  latest_fail_reason,\n  is_killed\nFROM clusterAllReplicas(default, system.mutations)"
             }
           ]
         },
@@ -8128,6 +8913,142 @@
                 }
               ],
               "sql": "-- tier: essential\n-- Window: 3 days. part_log records every part event (NewPart, MergeParts, DownloadPart,\n-- RemovePart …) and reaches tens of GiB per week on a busy replica; three days keep a baseline around an incident at a fraction of the scan.\nSELECT\n    toStartOfInterval(event_time, toIntervalHour(1)) AS time,\n    event_type,\n    merge_reason,\n    partition_id,\n    hostname,\n    concat(database, '.', table) AS table_name,\n    error,\n    any(pl.exception) AS exception,\n    uniqExact(pl.exception) AS distinct_exceptions,\n    sum(peak_memory_usage) AS peak_memory_usage,\n    sum(duration_ms) AS duration_ms,\n    sum(size_in_bytes) AS size_in_bytes,\n    count() as count\nFROM clusterAllReplicas(default, system.part_log) AS pl\n-- part_name is deliberately NOT collected at all, in either form.\n--\n-- As a GROUP BY key it is fatal: it is unique per part, so keying on it turns\n-- this \"aggregate\" into a row-for-row copy of system.part_log (868 rows for\n-- 868 events on a toy dataset; millions over 7 days of production). That is\n-- the regression this file exists to avoid, so do not add it back as a key.\n--\n-- Sampled with any(part_name) it is merely useless: one arbitrary part out of\n-- however many the group covers, with nothing to say why that one was picked.\n-- It is not a handle you can troubleshoot from. The useful grain is\n-- bucket x table x event_type x merge_reason x partition x error, and\n-- partition_id is the identifier to follow up on.\n-- distinct_exceptions is the denominator for any(exception). Because the\n-- error code IS a group key, every row in a group shares it, so the sampled\n-- message is representative rather than arbitrary — but the text still varies\n-- with whatever identifier it embeds, and one message cannot say whether it\n-- stands for 1 failure or 400 identical ones. uniqExact gives that in a single\n-- integer, with no extra rows: 40 events / 1 distinct message is one recurring\n-- fault, 40 / 40 is forty different ones that happen to share a code.\n--\n-- any()/uniqExact() read the column through the `pl.` table alias on purpose.\n-- `any(exception) AS exception` puts `exception` in the query's alias scope,\n-- and aliases are global, so a bare `uniqExact(exception)` resolves to that\n-- aggregate rather than the column and the server rejects the query outright:\n-- \"Aggregate function any(exception) AS exception is found inside another\n-- aggregate function\" (ILLEGAL_AGGREGATION 184, hit on 26.7). Reordering the\n-- projection does not help. Qualifying sidesteps the alias entirely; verified\n-- on 22.8.21.38, 23.7.5.30 and 26.7.5.10.\n--\n-- Deliberately NOT a group key. Verified on 26.7: 8 UNKNOWN_DATABASE events\n-- produced 8 distinct messages (each names its own database), and grouping on\n-- the text turned 13 aggregated events into 13 rows — a row-for-row copy of\n-- the source, the same trap part_name had.\nWHERE (event_time > now() - INTERVAL 3 DAY AND event_time <= now())\nGROUP BY ALL"
+            }
+          ]
+        },
+        {
+          "name": "system.part_log_lag_tables_by_minute",
+          "variants": [
+            {
+              "file": "queries.cloud/system.part_log_lag_tables_by_minute.sql",
+              "applies_from": "22.8.0.0",
+              "sha256": "408dc22d09cb4c1e74be33575fac6dbb19533b9a10f3b187dc4803d8d738830a",
+              "tier": "full",
+              "tables": [
+                "system.part_log"
+              ],
+              "output_columns": [
+                {
+                  "name": "time",
+                  "expr": "toStartOfMinute(event_time)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "hostname",
+                  "expr": "hostName()",
+                  "class": "identifier"
+                },
+                {
+                  "name": "database",
+                  "class": "identifier"
+                },
+                {
+                  "name": "table",
+                  "class": "identifier"
+                },
+                {
+                  "name": "new_parts",
+                  "expr": "countIf(event_type = 'NewPart')",
+                  "class": "metadata"
+                },
+                {
+                  "name": "downloaded_parts",
+                  "expr": "countIf(event_type = 'DownloadPart')",
+                  "class": "metadata"
+                },
+                {
+                  "name": "failed_downloads",
+                  "expr": "countIf(event_type = 'DownloadPart' AND error != 0)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "merged_parts",
+                  "expr": "countIf(event_type IN ('MergeParts', 'MutatePart'))",
+                  "class": "metadata"
+                },
+                {
+                  "name": "download_ms",
+                  "expr": "sumIf(duration_ms, event_type = 'DownloadPart')",
+                  "class": "metadata"
+                },
+                {
+                  "name": "new_bytes",
+                  "expr": "sumIf(size_in_bytes, event_type = 'NewPart')",
+                  "class": "metadata"
+                },
+                {
+                  "name": "downloaded_bytes",
+                  "expr": "sumIf(size_in_bytes, event_type = 'DownloadPart')",
+                  "class": "metadata"
+                }
+              ],
+              "sql": "-- needs: lag_scope\n-- Parts created, downloaded and merged per host, table and minute, for the\n-- chosen tables only. A replica that stops picking up new parts shows\n-- minutes with no downloads while other replicas keep creating parts,\n-- followed by a burst. Only minutes with activity produce a row.\n-- Window: 6 h by default (-from/-to override). Rows: ≤ 20 tables × hosts ×\n-- active minutes, capped at 200 000.\nSELECT\n    toStartOfMinute(event_time)                              AS time,\n    hostName()                                               AS hostname,\n    database,\n    table,\n    countIf(event_type = 'NewPart')                          AS new_parts,\n    countIf(event_type = 'DownloadPart')                     AS downloaded_parts,\n    countIf(event_type = 'DownloadPart' AND error != 0)      AS failed_downloads,\n    countIf(event_type IN ('MergeParts', 'MutatePart'))      AS merged_parts,\n    sumIf(duration_ms, event_type = 'DownloadPart')          AS download_ms,\n    sumIf(size_in_bytes, event_type = 'NewPart')             AS new_bytes,\n    sumIf(size_in_bytes, event_type = 'DownloadPart')        AS downloaded_bytes\nFROM clusterAllReplicas(default, system.part_log)\nWHERE event_date >= toDate(now() - INTERVAL 6 HOUR, timezone()) AND event_date <= toDate(now(), timezone())\n  AND event_time > now() - INTERVAL 6 HOUR AND event_time <= now()\n  AND {lag_scope}\nGROUP BY time, hostname, database, table\nORDER BY time, hostname, database, table\nLIMIT 200000"
+            }
+          ]
+        },
+        {
+          "name": "system.part_log_propagation_lag_tables",
+          "variants": [
+            {
+              "file": "queries.cloud/system.part_log_propagation_lag_tables.sql",
+              "applies_from": "22.8.0.0",
+              "sha256": "f5ff104e239e7622bc3812aec1e598b02fe9a8dadd220d66364dfbaea6458aed",
+              "tier": "full",
+              "tables": [
+                "system.asynchronous_metric_log",
+                "system.part_log"
+              ],
+              "output_columns": [
+                {
+                  "name": "database",
+                  "class": "identifier"
+                },
+                {
+                  "name": "table",
+                  "class": "identifier"
+                },
+                {
+                  "name": "hours_after_restart",
+                  "expr": "intDiv(minutes_after_restart, 60)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "downloads",
+                  "expr": "count()",
+                  "class": "metadata"
+                },
+                {
+                  "name": "max_lag_s",
+                  "expr": "max(lag_s)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "p99_lag_s",
+                  "expr": "quantile(0.99)(lag_s)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "median_lag_s",
+                  "expr": "quantile(0.5)(lag_s)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "worst_replica",
+                  "expr": "argMax(hostname, lag_s)",
+                  "class": "identifier"
+                },
+                {
+                  "name": "worst_at",
+                  "expr": "toString(argMax(downloaded_at, lag_s))",
+                  "class": "metadata"
+                },
+                {
+                  "name": "replicas_over_5_min",
+                  "expr": "uniqExactIf(hostname, lag_s > 300)",
+                  "class": "identifier"
+                }
+              ],
+              "sql": "-- needs: lag_scope\n-- Insert propagation lag of the chosen tables (the query core engineers run\n-- by hand): for each part created on one replica in the window (NewPart),\n-- how long every other replica took to download it (DownloadPart), per\n-- table and hour after that replica's last restart. A download by a\n-- replica that restarted between the part's creation and the download is\n-- catch-up after downtime, not lag, and is left out. Restarts come from\n-- the Uptime metric (start = event_time - Uptime, samples < 1 h old).\n-- Blind spots: a part no replica downloaded within the window is not\n-- counted (virtual_parts_vs_parts_lag_tables shows those); and a replica\n-- that fell behind usually fetches the MERGED part instead of the inserted\n-- ones, which has no NewPart to match, so a long stall shows only its last\n-- few parts here — asynchronous_metric_log_lag_by_minute_1_day (delay per\n-- minute) and part_log_lag_tables_by_minute (downloads per minute) show its\n-- length. Measured on a 150 s stall: 5 of 15 inserts matched, max 63 s.\n-- Cloud only: it needs every replica's part_log. Both sides are read as\n-- subqueries over clusterAllReplicas, limited to the chosen tables, and\n-- joined on the initiator (joining a fan-out to a fan-out would run the\n-- right side on every replica). Window: 6 h by default. ≤ 500 rows.\nWITH\nrestarts AS\n(\n    SELECT hostname, groupArray(started_at) AS starts\n    FROM\n    (\n        SELECT hostName() AS hostname, min(event_time - toIntervalSecond(toUInt64(value))) AS started_at\n        FROM clusterAllReplicas(default, system.asynchronous_metric_log)\n        WHERE event_date >= toDate(now() - INTERVAL 6 HOUR, timezone()) AND event_time > now() - INTERVAL 6 HOUR AND event_time <= now()\n          AND metric = 'Uptime' AND value < 3600\n        GROUP BY hostname, intDiv(toUnixTimestamp(event_time - toIntervalSecond(toUInt64(value))), 600)\n    )\n    GROUP BY hostname\n),\ncreated AS\n(\n    SELECT database, table, part_name, min(event_time) AS created_at\n    FROM clusterAllReplicas(default, system.part_log)\n    WHERE event_date >= toDate(now() - INTERVAL 6 HOUR, timezone()) AND event_time > now() - INTERVAL 6 HOUR AND event_time <= now()\n      AND event_type = 'NewPart' AND {lag_scope}\n    GROUP BY database, table, part_name\n),\ndownloads AS\n(\n    SELECT hostName() AS hostname, database, table, part_name, event_time AS downloaded_at\n    FROM clusterAllReplicas(default, system.part_log)\n    WHERE event_date >= toDate(now() - INTERVAL 6 HOUR, timezone()) AND event_time > now() - INTERVAL 6 HOUR AND event_time <= now()\n      AND event_type = 'DownloadPart' AND {lag_scope}\n)\nSELECT\n    database,\n    table,\n    intDiv(minutes_after_restart, 60)          AS hours_after_restart,\n    count()                                    AS downloads,\n    max(lag_s)                                 AS max_lag_s,\n    quantile(0.99)(lag_s)                      AS p99_lag_s,\n    quantile(0.5)(lag_s)                       AS median_lag_s,\n    argMax(hostname, lag_s)                    AS worst_replica,\n    toString(argMax(downloaded_at, lag_s))     AS worst_at,\n    uniqExactIf(hostname, lag_s > 300)         AS replicas_over_5_min\nFROM\n(\n    SELECT\n        d.database                                                       AS database,\n        d.table                                                          AS table,\n        d.hostname                                                       AS hostname,\n        d.downloaded_at                                                  AS downloaded_at,\n        dateDiff('second', c.created_at, d.downloaded_at)                AS lag_s,\n        arrayExists(s -> c.created_at < s AND s <= d.downloaded_at, r.starts) AS catch_up_after_restart,\n        if(empty(arrayFilter(s -> s <= d.downloaded_at, r.starts)), NULL,\n           dateDiff('minute', arrayMax(arrayFilter(s -> s <= d.downloaded_at, r.starts)), d.downloaded_at)) AS minutes_after_restart\n    FROM downloads AS d\n    INNER JOIN created AS c ON d.database = c.database AND d.table = c.table AND d.part_name = c.part_name\n    LEFT JOIN restarts AS r ON d.hostname = r.hostname\n)\nWHERE NOT catch_up_after_restart\nGROUP BY database, table, hours_after_restart\nORDER BY max_lag_s DESC\nLIMIT 500"
             }
           ]
         },
@@ -8591,6 +9512,62 @@
                 }
               ],
               "sql": "-- tier: essential\nSELECT \n  user,\n  address,\n  elapsed,\n  read_rows,\n  read_bytes,\n  total_rows_approx,\n  memory_usage,\n  query_id,\n  is_cancelled,\n  is_all_data_sent\nFROM clusterAllReplicas(default, system.processes)"
+            }
+          ]
+        },
+        {
+          "name": "system.query_log_by_host_10m_1_day",
+          "variants": [
+            {
+              "file": "queries.cloud/system.query_log_by_host_10m_1_day.sql",
+              "applies_from": "22.8.0.0",
+              "sha256": "9e5df9dc8d7ebce5010d1199cc1651202c7554f3d7ccdb1e84c8654da6df16d8",
+              "tier": "essential",
+              "tables": [
+                "system.query_log"
+              ],
+              "output_columns": [
+                {
+                  "name": "time",
+                  "expr": "toStartOfTenMinutes(event_time)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "hostname",
+                  "expr": "hostName()",
+                  "class": "identifier"
+                },
+                {
+                  "name": "query_kind",
+                  "class": "metadata"
+                },
+                {
+                  "name": "queries",
+                  "expr": "count()",
+                  "class": "metadata"
+                },
+                {
+                  "name": "failed",
+                  "expr": "countIf(exception_code != 0)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "written_rows",
+                  "expr": "sum(written_rows)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "written_bytes",
+                  "expr": "sum(written_bytes)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "query_duration_ms",
+                  "expr": "sum(query_duration_ms)",
+                  "class": "metadata"
+                }
+              ],
+              "sql": "-- tier: essential\n-- Queries per host, 10 minutes and query kind over the last day: count,\n-- failures, rows and bytes written, time spent. query_log_by_hour_7_days is\n-- cluster-wide per hour; this places an insert surge or a failure burst on\n-- one replica. All kinds are kept (a filter on the kind names would put\n-- DDL words in a string literal, which the query check refuses).\n-- Rows: hosts × 144 × kinds (about ten).\nSELECT\n    toStartOfTenMinutes(event_time)     AS time,\n    hostName()                          AS hostname,\n    query_kind,\n    count()                             AS queries,\n    countIf(exception_code != 0)        AS failed,\n    sum(written_rows)                   AS written_rows,\n    sum(written_bytes)                  AS written_bytes,\n    sum(query_duration_ms)              AS query_duration_ms\nFROM clusterAllReplicas(default, system.query_log)\nWHERE event_date >= toDate(now() - INTERVAL 1 DAY, timezone()) AND event_date <= toDate(now(), timezone())\n  AND event_time > now() - INTERVAL 1 DAY AND event_time <= now()\n  AND type != 'QueryStart'\nGROUP BY time, hostname, query_kind\nORDER BY time, hostname, query_kind\nLIMIT 100000"
             }
           ]
         },
@@ -9324,6 +10301,115 @@
           ]
         },
         {
+          "name": "system.replicas_smt_lag_tables",
+          "variants": [
+            {
+              "file": "queries.cloud/26.6.1.0/system.replicas_smt_lag_tables.sql",
+              "applies_from": "26.6.1.0",
+              "sha256": "00ca8579fe0de0905ce39206276cfbe3c9cf1adffa1ffe0c84886a1661a05684",
+              "tier": "essential",
+              "tables": [
+                "system.replicas"
+              ],
+              "output_columns": [
+                {
+                  "name": "hostname",
+                  "expr": "hostName()",
+                  "class": "identifier"
+                },
+                {
+                  "name": "database",
+                  "class": "identifier"
+                },
+                {
+                  "name": "table",
+                  "class": "identifier"
+                },
+                {
+                  "name": "is_parts_update_leader",
+                  "class": "metadata"
+                },
+                {
+                  "name": "virtual_parts_last_update_delay_from_now",
+                  "class": "metadata"
+                },
+                {
+                  "name": "virtual_parts_last_update_delay_from_last_change",
+                  "class": "metadata"
+                },
+                {
+                  "name": "outdated_parts_in_keeper",
+                  "class": "metadata"
+                },
+                {
+                  "name": "absolute_delay",
+                  "class": "metadata"
+                },
+                {
+                  "name": "queue_size",
+                  "class": "metadata"
+                }
+              ],
+              "sql": "-- tier: essential\n-- needs: lag_scope\n-- How stale each replica's view of the chosen tables' parts is (26.6+):\n-- virtual_parts_last_update_delay_from_now = seconds since the replica last\n-- refreshed its list of the table's parts; _from_last_change = how far\n-- behind the latest change that refresh was; outdated_parts_in_keeper =\n-- outdated parts still registered in Keeper. Measured on 26.6: each of\n-- these columns costs about 4 Keeper requests per table per replica, so they\n-- are read for the lag scope only (≤ 20 tables).\nSELECT\n    hostName()                                          AS hostname,\n    database,\n    table,\n    is_parts_update_leader,\n    virtual_parts_last_update_delay_from_now,\n    virtual_parts_last_update_delay_from_last_change,\n    outdated_parts_in_keeper,\n    absolute_delay,\n    queue_size\nFROM clusterAllReplicas(default, system.replicas)\nWHERE engine LIKE 'Shared%' AND {lag_scope}\nORDER BY database, table, hostname"
+            }
+          ]
+        },
+        {
+          "name": "system.replicas_smt_state",
+          "variants": [
+            {
+              "file": "queries.cloud/26.6.1.0/system.replicas_smt_state.sql",
+              "applies_from": "26.6.1.0",
+              "sha256": "2961ddcc07100555b3af69069237252ab17e55f48739848f97766c7330cc96cb",
+              "tier": "essential",
+              "tables": [
+                "system.replicas"
+              ],
+              "output_columns": [
+                {
+                  "name": "hostname",
+                  "expr": "hostName()",
+                  "class": "identifier"
+                },
+                {
+                  "name": "database",
+                  "class": "identifier"
+                },
+                {
+                  "name": "table",
+                  "class": "identifier"
+                },
+                {
+                  "name": "is_parts_update_leader",
+                  "class": "metadata"
+                },
+                {
+                  "name": "merge_coordinator_replica",
+                  "class": "metadata"
+                },
+                {
+                  "name": "last_queue_update",
+                  "expr": "toString(last_queue_update)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "absolute_delay",
+                  "class": "metadata"
+                },
+                {
+                  "name": "inserts_in_queue",
+                  "class": "metadata"
+                },
+                {
+                  "name": "queue_size",
+                  "class": "metadata"
+                }
+              ],
+              "sql": "-- tier: essential\n-- SharedMergeTree replica state per host (26.6+): who leads part updates and\n-- merge coordination, and how far behind each replica is. Only columns that\n-- send no Keeper request — measured on 26.6 (aggregated_zookeeper_log,\n-- StorageSharedMergeTree::getStatus): virtual_parts_last_update_delay_* and\n-- outdated_parts_in_keeper cost about 4 Keeper requests per table per\n-- replica, so they are read for the lag scope only\n-- (replicas_smt_lag_tables). Problem rows first, 200 per host.\nSELECT\n    hostName()                                          AS hostname,\n    database,\n    table,\n    is_parts_update_leader,\n    merge_coordinator_replica,\n    toString(last_queue_update)                         AS last_queue_update,\n    absolute_delay,\n    inserts_in_queue,\n    queue_size\nFROM clusterAllReplicas(default, system.replicas)\nWHERE engine LIKE 'Shared%'\nORDER BY absolute_delay DESC, queue_size DESC, database, table\nLIMIT 200 BY hostname"
+            }
+          ]
+        },
+        {
           "name": "system.replicated_fetches",
           "variants": [
             {
@@ -9532,6 +10618,57 @@
                 }
               ],
               "sql": "-- tier: essential\n-- Cloud runs 23.5 and newer, so this root file can use `default`\n-- unconditionally (added to system.settings in 23.4) and needs no\n-- version rung. The onprem/gov trees keep a 22.8-compatible root plus a\n-- 23.4.1.0 override, because their floor is 22.8.\n--\n-- The effective session-level settings. Config files show what was\n-- written on disk; this shows what the server actually resolved.\n-- changed = 1 marks every setting that deviates from the default.\n--\n-- `readonly` is deliberately not collected: it reports this session's\n-- readonly=1 (pkg/clickhouse.go:176), so it is 1 for every row on every\n-- run and would read as \"a profile has locked every setting\". Real\n-- per-profile constraints live in system.settings_profile_elements.\nSELECT\n    name,\n    value,\n    `default`,\n    changed,\n    type\nFROM system.settings\nORDER BY name"
+            }
+          ]
+        },
+        {
+          "name": "system.smt_outdated_condemned_lag_tables",
+          "variants": [
+            {
+              "file": "queries.cloud/26.6.1.0/system.smt_outdated_condemned_lag_tables.sql",
+              "applies_from": "26.6.1.0",
+              "sha256": "8b53be1b726661529fcf79f9f5d3f7cb6a871d8d50f00bf3a07b525c09861c3f",
+              "tier": "essential",
+              "needs_keeper": true,
+              "tables": [
+                "system.shared_merge_tree_condemned_parts",
+                "system.shared_merge_tree_outdated_parts"
+              ],
+              "output_columns": [
+                {
+                  "name": "hostname",
+                  "class": "identifier"
+                },
+                {
+                  "name": "database",
+                  "class": "identifier"
+                },
+                {
+                  "name": "table",
+                  "class": "identifier"
+                },
+                {
+                  "name": "outdated_parts",
+                  "expr": "sumIf(n, kind = 'outdated')",
+                  "class": "metadata"
+                },
+                {
+                  "name": "oldest_outdated_since",
+                  "expr": "toString(minIf(since, kind = 'outdated'))",
+                  "class": "metadata"
+                },
+                {
+                  "name": "condemned_parts",
+                  "expr": "maxIf(n, kind = 'condemned')",
+                  "class": "metadata"
+                },
+                {
+                  "name": "oldest_condemned_since",
+                  "expr": "toString(minIf(since, kind = 'condemned'))",
+                  "class": "metadata"
+                }
+              ],
+              "sql": "-- tier: essential\n-- needs: keeper\n-- needs: lag_scope\n-- Outdated and condemned parts of the chosen tables, per host (26.6+).\n-- MUST stay scoped: measured on 26.6, system.shared_merge_tree_outdated_parts\n-- sends about one Keeper List per SharedMergeTree table it visits (~724 per\n-- run for 1 086 tables; ~1 with a one-table filter) — unfiltered on a\n-- 27 000-table, 30-replica cluster that is ~800 000 Keeper requests.\n-- shared_merge_tree_condemned_parts sent none.\nSELECT\n    hostname,\n    database,\n    table,\n    sumIf(n, kind = 'outdated')                        AS outdated_parts,\n    toString(minIf(since, kind = 'outdated'))          AS oldest_outdated_since,\n    maxIf(n, kind = 'condemned')                       AS condemned_parts,\n    toString(minIf(since, kind = 'condemned'))         AS oldest_condemned_since\nFROM\n(\n    SELECT hostName() AS hostname, database, table, 'outdated' AS kind, count() AS n, min(outdated_since) AS since\n    FROM clusterAllReplicas(default, system.shared_merge_tree_outdated_parts)\n    WHERE {lag_scope}\n    GROUP BY hostname, database, table\n    UNION ALL\n    SELECT hostName() AS hostname, database, table, 'condemned' AS kind, any(total_condemned_parts) AS n, min(condemned_since) AS since\n    FROM clusterAllReplicas(default, system.shared_merge_tree_condemned_parts)\n    WHERE {lag_scope}\n    GROUP BY hostname, database, table\n)\nGROUP BY hostname, database, table\nORDER BY outdated_parts DESC, hostname, database, table"
             }
           ]
         },
@@ -10161,6 +11298,56 @@
           ]
         },
         {
+          "name": "system.text_log_by_template_1_day",
+          "variants": [
+            {
+              "file": "queries.cloud/system.text_log_by_template_1_day.sql",
+              "applies_from": "22.8.0.0",
+              "sha256": "7a8035f6b998b422a7fde90ece0fd4592299471cde0a58f1f86cc8d365af82b4",
+              "tier": "essential",
+              "tables": [
+                "system.text_log"
+              ],
+              "output_columns": [
+                {
+                  "name": "time",
+                  "expr": "toStartOfHour(event_time)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "hostname",
+                  "expr": "hostName()",
+                  "class": "identifier"
+                },
+                {
+                  "name": "level",
+                  "class": "metadata"
+                },
+                {
+                  "name": "logger_class",
+                  "expr": "multiIf(match(logger_name, '\\\\)\\\\(([A-Za-z]+)\\\\)$'), extract(logger_name, '\\\\)\\\\(([A-Za-z]+)\\\\)$'), match(logger_name, '^[A-Za-z0-9_:/]+ ?\\\\(.*\\\\)$'), extract(logger_name, '^([A-Za-z0-9_:/]+) ?\\\\('), match(logger_name, ' \\\\(([A-Za-z]+)\\\\)$'), extract(logger_name, ' \\\\(([A-Za-z]+)\\\\)$'), logger_name)",
+                  "class": "free_text"
+                },
+                {
+                  "name": "message_format_string",
+                  "class": "metadata"
+                },
+                {
+                  "name": "count",
+                  "expr": "count()",
+                  "class": "metadata"
+                },
+                {
+                  "name": "example",
+                  "expr": "anyLast(leftUTF8(message, 300))",
+                  "class": "free_text"
+                }
+              ],
+              "sql": "-- tier: essential\n-- Warning-and-worse log volume per hour, host, level, logger class and\n-- message template over the last day, with one example. text_log_histogram\n-- groups by logger class only; the template says WHICH error, so e.g. a\n-- Keeper \"node doesn't exist\" for dropped tables and a session expiry are\n-- counted apart. At most 300 rows per hour, the largest groups first.\nSELECT\n    toStartOfHour(event_time)                                                  AS time,\n    hostName()                                                                 AS hostname,\n    level,\n    multiIf(match(logger_name, '\\\\)\\\\(([A-Za-z]+)\\\\)$'),           extract(logger_name, '\\\\)\\\\(([A-Za-z]+)\\\\)$'),\n            match(logger_name, '^[A-Za-z0-9_:/]+ ?\\\\(.*\\\\)$'),       extract(logger_name, '^([A-Za-z0-9_:/]+) ?\\\\('),\n            match(logger_name, ' \\\\(([A-Za-z]+)\\\\)$'),              extract(logger_name, ' \\\\(([A-Za-z]+)\\\\)$'),\n            logger_name)                                               AS logger_class,\n    message_format_string,\n    count()                                                                    AS count,\n    anyLast(leftUTF8(message, 300))                                            AS example\nFROM clusterAllReplicas(default, system.text_log)\nWHERE event_date >= toDate(now() - INTERVAL 1 DAY, timezone()) AND event_date <= toDate(now(), timezone())\n  AND event_time > now() - INTERVAL 1 DAY AND event_time <= now()\n  AND level IN ('Warning', 'Error', 'Critical', 'Fatal')\nGROUP BY time, hostname, level, logger_class, message_format_string\nORDER BY time, count DESC\nLIMIT 300 BY time\nLIMIT 10000"
+            }
+          ]
+        },
+        {
           "name": "system.text_log_histogram_1_day",
           "variants": [
             {
@@ -10259,6 +11446,66 @@
           ]
         },
         {
+          "name": "system.text_log_lag_tables_messages",
+          "variants": [
+            {
+              "file": "queries.cloud/system.text_log_lag_tables_messages.sql",
+              "applies_from": "22.8.0.0",
+              "sha256": "6944e158462a4d662998958c7cb03c6d5cee533bb381487dfd198c651f548d44",
+              "tier": "full",
+              "tables": [
+                "system.text_log"
+              ],
+              "output_columns": [
+                {
+                  "name": "time",
+                  "expr": "toStartOfHour(event_time)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "hostname",
+                  "expr": "hostName()",
+                  "class": "identifier"
+                },
+                {
+                  "name": "database",
+                  "expr": "replaceRegexpAll(concat(lg[1], lg[2]), '\\\\\\\\(.)', '\\\\1')",
+                  "class": "identifier"
+                },
+                {
+                  "name": "table",
+                  "expr": "replaceRegexpAll(concat(lg[3], lg[4]), '\\\\\\\\(.)', '\\\\1')",
+                  "class": "identifier"
+                },
+                {
+                  "name": "logger_class",
+                  "expr": "multiIf(match(logger_name, '\\\\)\\\\(([A-Za-z]+)\\\\)$'), extract(logger_name, '\\\\)\\\\(([A-Za-z]+)\\\\)$'), match(logger_name, ' \\\\(([A-Za-z]+)\\\\)$'), extract(logger_name, ' \\\\(([A-Za-z]+)\\\\)$'), '')",
+                  "class": "free_text"
+                },
+                {
+                  "name": "level",
+                  "class": "metadata"
+                },
+                {
+                  "name": "message_format_string",
+                  "class": "metadata"
+                },
+                {
+                  "name": "count",
+                  "expr": "count()",
+                  "class": "metadata"
+                },
+                {
+                  "name": "example",
+                  "expr": "anyLast(leftUTF8(message, 300))",
+                  "class": "free_text"
+                }
+              ],
+              "sql": "-- needs: lag_scope\n-- Log messages of the chosen tables by template, per host, hour, level and\n-- logger class, Debug and above: which step of part discovery, fetching or\n-- Keeper access the table's own loggers report, and how often. One example\n-- line per group. message_format_string groups messages that differ only in\n-- their values. The logger-name prefilter (a startsWith per chosen table, on\n-- the LowCardinality logger_name) runs before the per-row extraction.\n-- Window: 6 h by default. Rows capped at 20 000.\n-- Table loggers are named backQuoteIfNeed(db).backQuoteIfNeed(table), so\n-- either part may be backquoted (the same parsing as the lag signal).\nWITH extractGroups(logger_name, '^(?:`((?:[^`\\\\\\\\]|\\\\\\\\.)*)`|([^.\\\\s`]+))\\\\.(?:`((?:[^`\\\\\\\\]|\\\\\\\\.)*)`|([^\\\\s`]+)) ') AS lg\nSELECT\n    toStartOfHour(event_time)                                                  AS time,\n    hostName()                                                                 AS hostname,\n    replaceRegexpAll(concat(lg[1], lg[2]), '\\\\\\\\(.)', '\\\\1')                 AS database,\n    replaceRegexpAll(concat(lg[3], lg[4]), '\\\\\\\\(.)', '\\\\1')                 AS table,\n    multiIf(match(logger_name, '\\\\)\\\\(([A-Za-z]+)\\\\)$'), extract(logger_name, '\\\\)\\\\(([A-Za-z]+)\\\\)$'),\n            match(logger_name, ' \\\\(([A-Za-z]+)\\\\)$'),   extract(logger_name, ' \\\\(([A-Za-z]+)\\\\)$'),\n            '')                                                                AS logger_class,\n    level,\n    message_format_string,\n    count()                                                                    AS count,\n    anyLast(leftUTF8(message, 300))                                            AS example\nFROM clusterAllReplicas(default, system.text_log)\nWHERE event_date >= toDate(now() - INTERVAL 6 HOUR, timezone()) AND event_date <= toDate(now(), timezone())\n  AND event_time > now() - INTERVAL 6 HOUR AND event_time <= now()\n  AND level IN ('Fatal', 'Critical', 'Error', 'Warning', 'Notice', 'Information', 'Debug')\n  AND {lag_scope_loggers}\n  AND {lag_scope}\nGROUP BY time, hostname, database, table, logger_class, level, message_format_string\nORDER BY time, count DESC\nLIMIT 20000"
+            }
+          ]
+        },
+        {
           "name": "system.version",
           "variants": [
             {
@@ -10290,6 +11537,43 @@
                 }
               ],
               "sql": "-- tier: essential\n-- The server version, and the anchors the alert checks need to read the\n-- other files the way a live query would: the server's own clock (now(),\n-- collected_at) and timezone — DateTime values in the other files are in\n-- that timezone — and the host name messages refer to (hashed in gov). In\n-- cloud mode this is the replica that answered, not every replica.\nSELECT\n  version()      AS version,\n  hostName() AS hostname,\n  timezone()     AS timezone,\n  toString(now()) AS collected_at"
+            }
+          ]
+        },
+        {
+          "name": "system.version_by_host",
+          "variants": [
+            {
+              "file": "queries.cloud/system.version_by_host.sql",
+              "applies_from": "22.8.0.0",
+              "sha256": "d849c7f8a6737ccd7e7f907ff777390b26cc54235cd720a1c99a970e77fd435f",
+              "tier": "essential",
+              "tables": [
+                "system.one"
+              ],
+              "output_columns": [
+                {
+                  "name": "hostname",
+                  "expr": "hostName()",
+                  "class": "identifier"
+                },
+                {
+                  "name": "version",
+                  "expr": "version()",
+                  "class": "metadata"
+                },
+                {
+                  "name": "uptime_s",
+                  "expr": "uptime()",
+                  "class": "metadata"
+                },
+                {
+                  "name": "started_at",
+                  "expr": "toString(now() - uptime())",
+                  "class": "metadata"
+                }
+              ],
+              "sql": "-- tier: essential\n-- Version and uptime of every replica. system.version comes from the one\n-- replica that answered; during a rolling upgrade the replicas run different\n-- builds, and this is the only place that shows which ran which.\nSELECT\n    hostName()                    AS hostname,\n    version()                     AS version,\n    uptime()                      AS uptime_s,\n    toString(now() - uptime())    AS started_at\nFROM clusterAllReplicas(default, system.one)\nORDER BY hostname"
             }
           ]
         },
@@ -10337,6 +11621,65 @@
                 }
               ],
               "sql": "-- Refreshable materialized views (REFRESH EVERY … / AFTER …) run on a schedule\n-- instead of on insert, so query_views_log never sees them and system.tables\n-- cannot tell them from an ordinary MV. This is the only table that says whether\n-- a refresh is Scheduled / Running / Disabled, when it last succeeded and what\n-- the last failure was. The schema graph colours these views differently.\n--\n-- No root file: the table arrived with refreshable MVs in 23.12, so this rung is\n-- simply skipped on older servers rather than failing there.\n--\n-- State table, not a log: there is no hostname column, so the replica is\n-- labelled with hostName() as every other cloud state collector does. One row\n-- per (replica, view) — in a replicated database each replica reports the\n-- shared schedule from its own point of view.\nSELECT\n    hostName() AS hostname,\n    database,\n    view,\n    status,\n    last_success_time,\n    next_refresh_time,\n    leftUTF8(exception, 500) AS exception\nFROM clusterAllReplicas(default, system.view_refreshes)"
+            }
+          ]
+        },
+        {
+          "name": "system.virtual_parts_vs_parts_lag_tables",
+          "variants": [
+            {
+              "file": "queries.cloud/26.6.1.0/system.virtual_parts_vs_parts_lag_tables.sql",
+              "applies_from": "26.6.1.0",
+              "sha256": "749324f6da9557f4a50d59327e47c63d9d6f0835fffeb24936be0c7876970992",
+              "tier": "essential",
+              "tables": [
+                "system.parts",
+                "system.virtual_parts"
+              ],
+              "output_columns": [
+                {
+                  "name": "hostname",
+                  "class": "identifier"
+                },
+                {
+                  "name": "database",
+                  "class": "identifier"
+                },
+                {
+                  "name": "table",
+                  "class": "identifier"
+                },
+                {
+                  "name": "partition_id",
+                  "class": "identifier"
+                },
+                {
+                  "name": "known_parts",
+                  "expr": "countIf(known)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "loaded_parts",
+                  "expr": "countIf(loaded)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "known_not_loaded",
+                  "expr": "countIf(known AND NOT loaded)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "known_max_block",
+                  "expr": "maxIf(max_block, known)",
+                  "class": "identifier"
+                },
+                {
+                  "name": "loaded_max_block",
+                  "expr": "maxIf(max_block, loaded)",
+                  "class": "identifier"
+                }
+              ],
+              "sql": "-- tier: essential\n-- needs: lag_scope\n-- What each replica KNOWS about the chosen tables' parts (system.virtual_parts:\n-- its view, refreshed from Keeper or the parts-update leader) against what it\n-- has LOADED (active system.parts), per host × table × partition. A replica\n-- with known_not_loaded > 0 knows of parts it has not fetched yet (a fetch\n-- problem); one whose known_max_block trails its siblings' does not know of\n-- them yet (a discovery problem). Only part_type 'Current' entries are\n-- parts; the others are pending operations. virtual_parts has no block\n-- columns: the part name is <partition_id>_<min>_<max>_<level>[_<mutation>],\n-- so the max block is the second field after the partition prefix.\n-- Approximate while a merge lands: a loaded merged part can cover virtual\n-- parts not yet refreshed. Measured on 26.6: reading virtual_parts sends no\n-- Keeper request. Tables: the lag scope only (≤ 20).\nSELECT\n    hostname,\n    database,\n    table,\n    partition_id,\n    countIf(known)                     AS known_parts,\n    countIf(loaded)                    AS loaded_parts,\n    countIf(known AND NOT loaded)      AS known_not_loaded,\n    maxIf(max_block, known)            AS known_max_block,\n    maxIf(max_block, loaded)           AS loaded_max_block\nFROM\n(\n    SELECT\n        hostname, database, table, partition_id, part_name,\n        max(src = 'virtual')           AS known,\n        max(src = 'loaded')            AS loaded,\n        max(max_block)                 AS max_block\n    FROM\n    (\n        SELECT hostName() AS hostname, database, table, partition_id, part_name, 'virtual' AS src,\n               toInt64OrZero(splitByChar('_', substring(part_name, length(partition_id) + 2))[2]) AS max_block\n        FROM clusterAllReplicas(default, system.virtual_parts)\n        WHERE part_type = 'Current' AND {lag_scope}\n        UNION ALL\n        SELECT hostName() AS hostname, database, table, partition_id, name AS part_name, 'loaded' AS src,\n               max_block_number AS max_block\n        FROM clusterAllReplicas(default, system.parts)\n        WHERE active AND {lag_scope}\n    )\n    GROUP BY hostname, database, table, partition_id, part_name\n)\nGROUP BY hostname, database, table, partition_id\nORDER BY known_not_loaded DESC, hostname, database, table, partition_id\nLIMIT 20000"
             }
           ]
         },
@@ -18917,6 +20260,42 @@
       "purpose": "limit the detached_parts scan to tables named in recent broken-part log lines (cloud: through clusterAllReplicas)"
     },
     {
+      "id": "lag_signal_replicas",
+      "location": "internal/query/lag_scope.go",
+      "when": "onprem and cloud, except -dry-run",
+      "sent_in_dry_run": false,
+      "tables": [
+        "system.replicas",
+        "system.tables"
+      ],
+      "sql": "SELECT db, tbl, reason, toUInt64(sum(score)) AS score,\n       (db, tbl) IN (SELECT database, name FROM system.tables) AS table_exists\nFROM\n(\n    SELECT database AS db, table AS tbl, 'lagging now' AS reason, toUInt64(max(absolute_delay)) AS score\n    FROM system.replicas\n    WHERE absolute_delay >= 60 OR is_readonly OR last_queue_update_exception != ''\n    GROUP BY db, tbl\n)\nGROUP BY db, tbl, reason\nORDER BY score DESC\nLIMIT 500\nFORMAT TSVRaw",
+      "purpose": "choose up to 20 tables with replication trouble for the lag collectors: tables lagging now (cloud: through clusterAllReplicas)"
+    },
+    {
+      "id": "lag_signal_text_log",
+      "location": "internal/query/lag_scope.go",
+      "when": "onprem and cloud, except -dry-run",
+      "sent_in_dry_run": false,
+      "tables": [
+        "system.tables",
+        "system.text_log"
+      ],
+      "sql": "SELECT db, tbl, reason, toUInt64(sum(score)) AS score,\n       (db, tbl) IN (SELECT database, name FROM system.tables) AS table_exists\nFROM\n(\n    WITH extractGroups(logger_name, '^(?:`((?:[^`\\\\\\\\]|\\\\\\\\.)*)`|([^.\\\\s`]+))\\\\.(?:`((?:[^`\\\\\\\\]|\\\\\\\\.)*)`|([^\\\\s`]+)) ') AS lg\n    SELECT replaceRegexpAll(concat(lg[1], lg[2]), '\\\\\\\\(.)', '\\\\1') AS db,\n           replaceRegexpAll(concat(lg[3], lg[4]), '\\\\\\\\(.)', '\\\\1') AS tbl,\n           'log lines' AS reason, count() AS score\n    FROM system.text_log\n    WHERE event_date >= toDate({from:6h}, timezone()) AND event_time > {from:6h} AND event_time <= {to:now}\n      AND level IN ('Fatal', 'Critical', 'Error', 'Warning')\n      AND (match(logger_name, '\\\\((Fetcher|PartsUpdate[A-Za-z]*|[A-Za-z]*RestartingThread|ReplicatedMergeTreeQueue|[A-Za-z]*ReplicaSet[A-Za-z]*)\\\\)$')\n           OR message ILIKE '%Keeper%' OR message ILIKE '%Session expired%' OR message ILIKE '%fetch%')\n    GROUP BY db, tbl\n    HAVING db != '' AND tbl != ''\n)\nGROUP BY db, tbl, reason\nORDER BY score DESC\nLIMIT 500\nFORMAT TSVRaw",
+      "purpose": "… tables whose fetch, part-update or Keeper loggers warned in the window"
+    },
+    {
+      "id": "lag_signal_part_log",
+      "location": "internal/query/lag_scope.go",
+      "when": "onprem and cloud, except -dry-run",
+      "sent_in_dry_run": false,
+      "tables": [
+        "system.part_log",
+        "system.tables"
+      ],
+      "sql": "SELECT db, tbl, reason, toUInt64(sum(score)) AS score,\n       (db, tbl) IN (SELECT database, name FROM system.tables) AS table_exists\nFROM\n(\n    SELECT database AS db, table AS tbl, 'failed fetches' AS reason, count() AS score\n    FROM system.part_log\n    WHERE event_date >= toDate({from:6h}, timezone()) AND event_time > {from:6h} AND event_time <= {to:now}\n      AND event_type = 'DownloadPart' AND error != 0\n    GROUP BY db, tbl\n)\nGROUP BY db, tbl, reason\nORDER BY score DESC\nLIMIT 500\nFORMAT TSVRaw",
+      "purpose": "… tables with failed part downloads in the window"
+    },
+    {
       "id": "keeper_targets",
       "location": "internal/keeper/fourletter.go",
       "when": "-keeper-mntr on (default in onprem and gov), 23.8 and newer",
@@ -19808,6 +21187,11 @@
       "name": "-skip-dashboard",
       "default": "false",
       "usage": "Skip generating HTML dashboard"
+    },
+    {
+      "name": "-tables",
+      "default": "",
+      "usage": "Comma-separated database.table list the replication-lag collectors always include (onprem and cloud; tables with lag, Keeper or fetch trouble in the window are added automatically, up to 20 in total)"
     },
     {
       "name": "-text-log-level",

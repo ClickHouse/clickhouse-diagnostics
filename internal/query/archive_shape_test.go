@@ -58,6 +58,12 @@ func TestPartLog_DoesNotCollectPartName(t *testing.T) {
 			continue
 		}
 		seen++
+		// The propagation-lag collector joins each download to the part's
+		// creation ON part_name; it groups by table and hour and returns
+		// ≤ 500 rows, so part_name is a join key, never an output column.
+		if filepath.Base(path) == "system.part_log_propagation_lag_tables.sql" {
+			continue
+		}
 
 		// Strip comment text before matching — whole-line AND trailing. Those
 		// files explain at length WHY part_name is absent, and that prose must

@@ -197,3 +197,43 @@ func TestExecutor_KeeperDownSkipsKeeperCollectors(t *testing.T) {
 		}
 	}
 }
+
+func TestExecutor_EmptyLagScopeSkipsLagCollectors(t *testing.T) {
+	f := newModesFixture(t, map[string]string{
+		"a_ess.sql": q("a_ess.sql", "essential"),
+		"lag.sql":   "-- needs: lag_scope\nSELECT 1 AS marker_lag FROM system.part_log WHERE {lag_scope}",
+	})
+	rec := runlog.New()
+	if _, err := NewExecutor(f.client).WithMode("onprem").WithRecorder(rec).ExecuteQueries(f.queries, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(f.order, ",") != "a_ess.sql" {
+		t.Fatalf("executed %v", f.order)
+	}
+	found := false
+	for _, e := range rec.Entries() {
+		if e.Name == "lag.sql" {
+			found = true
+			if e.Status != "skipped" || e.Extra != LagScopeSkipReason {
+				t.Errorf("entry %+v", e)
+			}
+		}
+	}
+	if !found {
+		t.Error("no run-log entry for lag.sql")
+	}
+}
+
+func TestExecutor_LagScopeRunsLagCollectors(t *testing.T) {
+	f := newModesFixture(t, map[string]string{
+		"lag.sql": "-- needs: lag_scope\nSELECT 1 AS marker_lag FROM system.text_log WHERE {lag_scope_loggers} AND {lag_scope}",
+	})
+	if _, err := NewExecutor(f.client).WithMode("onprem").WithRecorder(runlog.New()).
+		WithLagScope("(database, table) IN (('d', 't'))", "(startsWith(logger_name, 'd.t '))").
+		ExecuteQueries(f.queries, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(f.order, ",") != "lag.sql" {
+		t.Fatalf("executed %v", f.order)
+	}
+}

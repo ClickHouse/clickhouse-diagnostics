@@ -117,3 +117,12 @@ func TestShippedQueryFiles_NeedsKeeper(t *testing.T) {
 		})
 	}
 }
+
+func TestNeedsLagScope(t *testing.T) {
+	if !NeedsLagScope("-- tier: essential\n-- needs: lag_scope\nSELECT 1") {
+		t.Error("header not seen")
+	}
+	if NeedsLagScope("SELECT 1 -- needs: lag_scope") || NeedsLagScope("-- needs: keeper\nSELECT 1") {
+		t.Error("false positive")
+	}
+}

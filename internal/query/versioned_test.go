@@ -251,6 +251,23 @@ func TestFindVersionedFiles_RealRepoDirs(t *testing.T) {
 		"queries.onprem/system.aggregated_zookeeper_log_paths_1_day.sql":     true,
 		"queries.gov/system.aggregated_zookeeper_log_paths_1_day.sql":        true,
 		"queries.cloud/system.aggregated_zookeeper_log_paths_1_day.sql":      true,
+		// SharedMergeTree lag collectors. The VirtualParts*/PartsUpdate*
+		// metric_log columns and the system.replicas SMT columns were checked
+		// on 26.6; older servers skip them. Cloud only: onprem SMT clusters
+		// switch to cloud collection.
+		"queries.cloud/system.metric_log_smt_discovery_1_day.sql": true,
+		"queries.cloud/system.replicas_smt_state.sql":             true,
+		"queries.cloud/system.replicas_smt_lag_tables.sql":        true,
+		// system.virtual_parts and the SMT outdated/condemned tables were
+		// checked on 26.6; the per-table Keeper collector needs
+		// aggregated_zookeeper_log with component and is_subrequest (26.3).
+		"queries.cloud/system.virtual_parts_vs_parts_lag_tables.sql":    true,
+		"queries.cloud/system.smt_outdated_condemned_lag_tables.sql":    true,
+		"queries.cloud/system.aggregated_zookeeper_log_lag_tables.sql":  true,
+		"queries.onprem/system.aggregated_zookeeper_log_lag_tables.sql": true,
+		// text_log.message_format_string is 23.1+, newer than the onprem floor.
+		"queries.onprem/system.text_log_lag_tables_messages.sql": true,
+		"queries.onprem/system.text_log_by_template_1_day.sql":   true,
 		// system.zookeeper_connection.xid arrived in 24.3; the rule reads it
 		// and has no root twin on purpose — on an older server the check is
 		// not applicable, not failed.

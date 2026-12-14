@@ -1,0 +1,236 @@
+package query
+
+import (
+	"errors"
+	"strings"
+	"testing"
+)
+
+func TestParseTablesFlag(t *testing.T) {
+	got, err := ParseTablesFlag(" db.t1, db2.my.table ,,db3.o'b ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := [][2]string{{"db", "t1"}, {"db2", "my.table"}, {"db3", "o'b"}}
+	if len(got) != len(want) {
+		t.Fatalf("got %v", got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("%d: got %v want %v", i, got[i], want[i])
+		}
+	}
+	for _, bad := range []string{"nodot", ".t", "db.", "db .t"} {
+		if _, err := ParseTablesFlag(bad); err == nil {
+			t.Errorf("%q: want error", bad)
+		}
+	}
+	if got, err := ParseTablesFlag(""); err != nil || got != nil {
+		t.Errorf("empty: %v %v", got, err)
+	}
+}
+
+func TestLagSignalQueries_IndependentSources(t *testing.T) {
+	tables := map[string]string{"replicas": "system.replicas", "text_log": "system.text_log", "part_log": "system.part_log"}
+	for _, mode := range []string{"onprem", "cloud"} {
+		srcs := LagSignalQueries(mode)
+		if len(srcs) != 3 {
+			t.Fatalf("%s: want 3 sources, got %d", mode, len(srcs))
+		}
+		for _, src := range srcs {
+			own, ok := tables[src.Name]
+			if !ok {
+				t.Fatalf("unexpected source %q", src.Name)
+			}
+			// A missing or slow log table must not take the others down:
+			// each source reads only its own table (plus system.tables).
+			for name, other := range tables {
+				if name != src.Name && strings.Contains(src.SQL, other) {
+					t.Errorf("%s/%s also reads %s", mode, src.Name, other)
+				}
+			}
+			if !strings.Contains(src.SQL, own) || !strings.Contains(src.SQL, "system.tables") {
+				t.Errorf("%s/%s must read %s and system.tables", mode, src.Name, own)
+			}
+			if (mode == "cloud") != strings.Contains(src.SQL, "clusterAllReplicas(default, "+own+")") {
+				t.Errorf("%s/%s: wrong fan-out:\n%s", mode, src.Name, src.SQL)
+			}
+			// TSV escapes ' and \ in names; ParseLagSignal reads raw fields.
+			if !strings.HasSuffix(strings.TrimSpace(src.SQL), "FORMAT TSVRaw") {
+				t.Errorf("%s/%s must end with FORMAT TSVRaw", mode, src.Name)
+			}
+			if err := ValidateQueryContent(Apply(src.SQL, Vars{Mode: mode})); err != nil {
+				t.Errorf("%s/%s fails the safety check: %v", mode, src.Name, err)
+			}
+			if u := UnboundPlaceholders(Apply(src.SQL, Vars{Mode: mode})); len(u) > 0 {
+				t.Errorf("%s/%s unbound: %v", mode, src.Name, u)
+			}
+		}
+	}
+}
+
+func TestBackQuoteIfNeed(t *testing.T) {
+	for in, want := range map[string]string{
+		"events": "events", "_t1": "_t1", "my-table": "`my-table`", "my.table": "`my.table`",
+		"1abc": "`1abc`", "a b": "`a b`", "a`b": "`a\\`b`", `a\b`: "`a\\\\b`", "o'b": "`o'b`",
+	} {
+		if got := backQuoteIfNeed(in); got != want {
+			t.Errorf("backQuoteIfNeed(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestLagScopeLoggers_QuotedNames(t *testing.T) {
+	// ClickHouse names table loggers with backQuoteIfNeed(db).backQuoteIfNeed(t).
+	got := LagScopeLoggers([]LagTable{{DB: "db", Table: "my-table"}, {DB: "my-db", Table: "o'b"}})
+	for _, want := range []string{"startsWith(logger_name, 'db.`my-table` ')", "startsWith(logger_name, '`my-db`.`o\\'b` ')"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("%s\nmissing %s", got, want)
+		}
+	}
+}
+
+func TestParseLagSignal(t *testing.T) {
+	tsv := "db\tt\tlagging now\t3600\t1\nbad line\ndb\tgone\tlog lines\t12\t0\n\t\tx\t1\t1\n"
+	got := ParseLagSignal(tsv)
+	if len(got) != 2 {
+		t.Fatalf("got %+v", got)
+	}
+	if got[0] != (LagCandidate{"db", "t", "lagging now", 3600, true}) || got[1].Exists {
+		t.Errorf("got %+v", got)
+	}
+}
+
+func TestChooseLagTables_RankCapDedupe(t *testing.T) {
+	explicit := [][2]string{{"x", "named"}}
+	cands := []LagCandidate{
+		{"a", "logs", "log lines", 500, true},
+		{"a", "logs", "failed fetches", 7, true},
+		{"b", "lag", "lagging now", 60, true},
+		{"b", "lag2", "lagging now", 3600, true},
+		{"x", "named", "lagging now", 99, true},
+		{"c", "gone", "log lines", 9999, false},
+	}
+	chosen, dropped := ChooseLagTables(explicit, cands, 20)
+	var names []string
+	for _, c := range chosen {
+		names = append(names, c.DB+"."+c.Table)
+	}
+	if got := strings.Join(names, ","); got != "x.named,b.lag2,b.lag,a.logs" {
+		t.Fatalf("order %s", got)
+	}
+	if chosen[0].Reason != "named with -tables" || chosen[3].Reason != "log lines 500; failed fetches 7" || chosen[3].Score != 507 {
+		t.Errorf("reasons %+v", chosen)
+	}
+	if dropped != 1 {
+		t.Errorf("dropped %d", dropped)
+	}
+	var many []LagCandidate
+	for i := 0; i < 30; i++ {
+		many = append(many, LagCandidate{"d", string(rune('a'+i)) + "t", "log lines", uint64(i), true})
+	}
+	var ex [][2]string
+	for i := 0; i < 22; i++ {
+		ex = append(ex, [2]string{"e", string(rune('a'+i)) + "t"})
+	}
+	chosen, _ = ChooseLagTables(ex, many, 20)
+	if len(chosen) != 22 {
+		t.Errorf("explicit tables must all be kept beyond the cap: %d", len(chosen))
+	}
+	chosen, _ = ChooseLagTables(nil, many, 20)
+	if len(chosen) != 20 || chosen[0].Score != 29 {
+		t.Errorf("auto cap: %d first %+v", len(chosen), chosen[0])
+	}
+}
+
+func TestLagScope_Rendering(t *testing.T) {
+	if LagScope(nil) != "" || LagScopeLoggers(nil) != "" {
+		t.Fatal("empty list must render empty")
+	}
+	tb := []LagTable{{DB: "db", Table: "t"}, {DB: "d'b", Table: `x\y`}}
+	if got, want := LagScope(tb), `(database, table) IN (('db', 't'), ('d\'b', 'x\\y'))`; got != want {
+		t.Errorf("scope\n got %s\nwant %s", got, want)
+	}
+	if got, want := LagScopeLoggers(tb), "(startsWith(logger_name, 'db.t ') OR startsWith(logger_name, '`d\\'b`.`x\\\\\\\\y` '))"; got != want {
+		t.Errorf("loggers\n got %s\nwant %s", got, want)
+	}
+}
+
+func TestLagScopeNote(t *testing.T) {
+	if got := LagScopeNote(nil, 0, nil); got != "none — lag collectors skipped" {
+		t.Errorf("got %q", got)
+	}
+	tb := []LagTable{{"db", "t", "lagging now, 3600", 3600}, {"db", "u", "log lines 4", 4}}
+	got := LagScopeNote(tb, 2, nil)
+	for _, want := range []string{"2 table(s)", "db.t (lagging now, 3600)", "db.u (log lines 4)", "2 named table(s) no longer exist"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("%q missing %q", got, want)
+		}
+	}
+	got = LagScopeNote(tb[:1], 0, errors.New("text_log: Code: 60. UNKNOWN_TABLE"))
+	if !strings.Contains(got, "signal source failed (text_log: Code: 60") || !strings.Contains(got, "db.t") {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestApply_LagScope(t *testing.T) {
+	sql := "SELECT 1 FROM system.part_log WHERE {lag_scope} AND {lag_scope_loggers}"
+	got := Apply(sql, Vars{Mode: "onprem", LagScope: "(database, table) IN (('d', 't'))", LagScopeLoggers: "(startsWith(logger_name, 'd.t '))"})
+	if strings.Contains(got, "{lag_scope") {
+		t.Fatalf("unbound: %s", got)
+	}
+	left := Apply(sql, Vars{Mode: "onprem"})
+	if u := UnboundPlaceholders(left); len(u) != 2 {
+		t.Fatalf("empty scope must stay unbound, got %v", u)
+	}
+}
+
+// Measured on 26.6 SharedMergeTree (aggregated_zookeeper_log, component
+// StorageSharedMergeTree::getStatus): reading either of these system.replicas
+// columns sends about 4 Keeper requests per table per replica — 3.2 million
+// on a 27 000-table, 30-replica cluster. is_parts_update_leader,
+// merge_coordinator_replica, absolute_delay and the queue columns send none.
+// A file that reads them must be limited to the lag scope.
+func TestKeeperCostlyReplicaColumnsNeedLagScope(t *testing.T) {
+	costly := []string{"virtual_parts_last_update_delay", "outdated_parts_in_keeper"}
+	for _, path := range realRepoSQLFiles(t) {
+		var code []string
+		for _, line := range strings.Split(readFileForTest(t, path), "\n") {
+			if i := strings.Index(line, "--"); i >= 0 {
+				line = line[:i]
+			}
+			code = append(code, line)
+		}
+		body := strings.Join(code, "\n")
+		if !strings.Contains(body, "system.replicas") {
+			continue
+		}
+		for _, c := range costly {
+			if strings.Contains(body, c) && !NeedsLagScope(readFileForTest(t, path)) {
+				t.Errorf("%s reads system.replicas.%s* without `-- needs: lag_scope` — "+
+					"about 4 Keeper requests per table per replica", path, c)
+			}
+		}
+	}
+}
+
+// text_log_lag_tables_messages filters on the database and table it parses
+// from logger_name; it must parse them as the signal does, backquoted names
+// included, or a table like db.`my-table` is chosen and then never matched.
+func TestTextLogLagMessagesUsesLoggerExtraction(t *testing.T) {
+	want := strings.TrimSuffix(loggerGroupsSQL, " AS lg")
+	n := 0
+	for _, path := range realRepoSQLFiles(t) {
+		if !strings.HasSuffix(path, "system.text_log_lag_tables_messages.sql") {
+			continue
+		}
+		n++
+		body := readFileForTest(t, path)
+		if !strings.Contains(body, want) || !strings.Contains(body, "concat(lg[3], lg[4])") {
+			t.Errorf("%s does not use the shared logger-name extraction", path)
+		}
+	}
+	if n != 2 {
+		t.Fatalf("want the cloud and onprem files, found %d", n)
+	}
+}

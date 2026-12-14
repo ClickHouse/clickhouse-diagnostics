@@ -49,6 +49,9 @@ type Executor struct {
 	observed bool
 	// detachedScope / detachedScopeP fill {detached_scope(_p)}.
 	detachedScope, detachedScopeP string
+	// lagScope / lagScopeLoggers fill {lag_scope(_loggers)}; empty skips
+	// `-- needs: lag_scope` collectors.
+	lagScope, lagScopeLoggers string
 	// keeperDown: skip collectors that need a live Keeper session, with
 	// this reason.
 	keeperDown string
@@ -67,6 +70,12 @@ func (e *Executor) WithKeeperDown(reason string) *Executor {
 // WithDetachedScope sets the detached-parts scope (see DetachedScope).
 func (e *Executor) WithDetachedScope(scope, qualified string) *Executor {
 	e.detachedScope, e.detachedScopeP = scope, qualified
+	return e
+}
+
+// WithLagScope sets the replication-lag table scope (see LagScope).
+func (e *Executor) WithLagScope(scope, loggers string) *Executor {
+	e.lagScope, e.lagScopeLoggers = scope, loggers
 	return e
 }
 
@@ -178,6 +187,11 @@ func (e *Executor) ExecuteQueries(queries map[string]internal.QueryFile, outputD
 			skippedCount++
 			continue
 		}
+		if oq.needsLagScope && e.lagScope == "" {
+			e.skip(query, LagScopeSkipReason)
+			skippedCount++
+			continue
+		}
 		if tripped, why := e.watch.Tripped(); tripped && oq.tier != TierEssential {
 			e.skip(query, "essential collection: "+why)
 			skippedCount++
@@ -250,13 +264,15 @@ func (e *Executor) executeQuery(query internal.QueryFile, outputDir, timestamp s
 	// break out of the SQL string literal.
 	build := func(lookback time.Duration) (string, error) {
 		sqlText := Apply(string(queryContent), Vars{
-			Mode:           e.mode,
-			From:           e.from,
-			To:             e.to,
-			GovSalt:        e.salt,
-			MaxLookback:    lookback,
-			DetachedScope:  e.detachedScope,
-			DetachedScopeP: e.detachedScopeP,
+			Mode:            e.mode,
+			From:            e.from,
+			To:              e.to,
+			GovSalt:         e.salt,
+			MaxLookback:     lookback,
+			DetachedScope:   e.detachedScope,
+			DetachedScopeP:  e.detachedScopeP,
+			LagScope:        e.lagScope,
+			LagScopeLoggers: e.lagScopeLoggers,
 		})
 
 		// A placeholder left unbound would reach the server as a literal
@@ -425,9 +441,10 @@ func redactResult(queryName, ext, result string) (string, string) {
 }
 
 type tieredQuery struct {
-	file        internal.QueryFile
-	tier        string
-	needsKeeper bool
+	file          internal.QueryFile
+	tier          string
+	needsKeeper   bool
+	needsLagScope bool
 }
 
 // orderByTier sorts collectors essential-first, then by name. A file whose
@@ -435,14 +452,15 @@ type tieredQuery struct {
 func orderByTier(queries map[string]internal.QueryFile) []tieredQuery {
 	out := make([]tieredQuery, 0, len(queries))
 	for _, q := range queries {
-		tier, needs := TierFull, false
+		tier, needs, lag := TierFull, false, false
 		if b, err := os.ReadFile(q.FullPath); err == nil {
 			if t, err := ParseTier(string(b)); err == nil {
 				tier = t
 			}
 			needs = NeedsKeeper(string(b))
+			lag = NeedsLagScope(string(b))
 		}
-		out = append(out, tieredQuery{q, tier, needs})
+		out = append(out, tieredQuery{file: q, tier: tier, needsKeeper: needs, needsLagScope: lag})
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if (out[i].tier == TierEssential) != (out[j].tier == TierEssential) {
