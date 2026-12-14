@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -718,6 +717,9 @@ func main() {
 		fmt.Printf("Collection window: %s\n", describeWindow(collectFrom, collectTo))
 	}
 
+	// The time budget covers the lag signal below as well as the collectors.
+	watch.Start()
+
 	// Replication-lag scope: the tables the lag collectors read (`-- needs:
 	// lag_scope`, query.LagScope). One signal query, so every replica is
 	// asked about the same tables; -tables adds named ones. Not in gov.
@@ -728,20 +730,12 @@ func main() {
 			lagScope, lagScopeLoggers = query.DryRunLagScope, query.DryRunLagScopeLoggers
 			note = "chosen at run time (dry-run shows an example table)"
 		} else {
-			// One query per source: a server without text_log or part_log
-			// still gets its lagging-now tables.
-			var cands []query.LagCandidate
-			var failed []error
-			for _, src := range query.LagSignalQueries(effectiveMode) {
-				raw, err := client.ExecuteQueryReal(query.Apply(src.SQL,
-					query.Vars{Mode: effectiveMode, From: collectFrom, To: collectTo}))
-				if err != nil {
-					failed = append(failed, fmt.Errorf("%s: %w", src.Name, err))
-					continue
-				}
-				cands = append(cands, query.ParseLagSignal(raw)...)
-			}
-			serr := errors.Join(failed...)
+			// One query per source, so a server without text_log or part_log
+			// still gets its lagging-now tables. Inside the time budget and
+			// seen by the watchdog, like any collector.
+			cands, serr := query.RunLagSignal(effectiveMode,
+				query.Vars{Mode: effectiveMode, From: collectFrom, To: collectTo},
+				client.ExecuteQueryReal, watch.Observe, watch.OverBudget)
 			chosen, dropped := query.ChooseLagTables(lagExplicit, cands, query.LagScopeMax)
 			lagScope, lagScopeLoggers = query.LagScope(chosen), query.LagScopeLoggers(chosen)
 			note = query.LagScopeNote(chosen, dropped, serr)
@@ -755,7 +749,6 @@ func main() {
 		WithWindow(collectFrom, collectTo).WithMode(effectiveMode).WithRecorder(rec).WithWatchdog(watch).
 		WithDetachedScope(detachedScope, detachedScopeP).WithKeeperDown(keeperDownReason).
 		WithLagScope(lagScope, lagScopeLoggers)
-	watch.Start()
 	phaseStart := time.Now()
 	finalOutputDir, err := queryManager.ExecuteQueries(client, queriesDir, serverVersion, outputDir, govSalt)
 	rec.Phase("collectors", time.Since(phaseStart), "")

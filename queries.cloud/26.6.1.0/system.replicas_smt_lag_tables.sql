@@ -1,4 +1,5 @@
 -- tier: essential
+-- needs: keeper
 -- needs: lag_scope
 -- How stale each replica's view of the chosen tables' parts is (26.6+):
 -- virtual_parts_last_update_delay_from_now = seconds since the replica last

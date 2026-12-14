@@ -1,10 +1,12 @@
 package query
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Replication-lag scope.
@@ -128,6 +130,37 @@ FORMAT TSVRaw`
       AND event_type = 'DownloadPart' AND error != 0
     GROUP BY db, tbl`)},
 	}
+}
+
+// RunLagSignal runs the signal sources in order through exec and returns
+// their candidates, plus one joined error naming each source that failed or
+// was skipped. observe sees every query's duration and error (the
+// watchdog's timeout / slow-query fallback); stop is asked before each
+// source (the time budget) and skips the rest once it says so.
+func RunLagSignal(mode string, vars Vars, exec func(string) (string, error),
+	observe func(string, time.Duration, error), stop func() bool) ([]LagCandidate, error) {
+	var cands []LagCandidate
+	var failed []string
+	for _, src := range LagSignalQueries(mode) {
+		if stop != nil && stop() {
+			failed = append(failed, src.Name+": skipped, time budget spent")
+			continue
+		}
+		start := time.Now()
+		raw, err := exec(Apply(src.SQL, vars))
+		if observe != nil {
+			observe("lag_signal_"+src.Name, time.Since(start), err)
+		}
+		if err != nil {
+			failed = append(failed, src.Name+": "+err.Error())
+			continue
+		}
+		cands = append(cands, ParseLagSignal(raw)...)
+	}
+	if len(failed) == 0 {
+		return cands, nil
+	}
+	return cands, errors.New(strings.Join(failed, "; "))
 }
 
 // backQuoteIfNeed mirrors ClickHouse's: a plain identifier stays as is,

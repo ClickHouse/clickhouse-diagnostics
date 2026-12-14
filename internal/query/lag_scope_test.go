@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseTablesFlag(t *testing.T) {
@@ -208,6 +209,10 @@ func TestKeeperCostlyReplicaColumnsNeedLagScope(t *testing.T) {
 			continue
 		}
 		for _, c := range costly {
+			if strings.Contains(body, c) && !NeedsKeeper(readFileForTest(t, path)) {
+				t.Errorf("%s reads system.replicas.%s* without `-- needs: keeper` — "+
+					"it must be skipped when Keeper is down", path, c)
+			}
 			if strings.Contains(body, c) && !NeedsLagScope(readFileForTest(t, path)) {
 				t.Errorf("%s reads system.replicas.%s* without `-- needs: lag_scope` — "+
 					"about 4 Keeper requests per table per replica", path, c)
@@ -285,7 +290,7 @@ func TestPropagationLag_WindowAndLateDownloads(t *testing.T) {
 	if strings.Contains(body, "{from:6h}") || !strings.Contains(body, "{from:2h}") {
 		t.Error("default window must be 2 h")
 	}
-	late := "least({to:now} + toIntervalHour(3), now())"
+	late := "{to:now} + toIntervalHour(3)"
 	cte := func(name, next string) string {
 		i := strings.Index(body, name+" AS")
 		j := strings.Index(body, next)
@@ -298,11 +303,50 @@ func TestPropagationLag_WindowAndLateDownloads(t *testing.T) {
 		"restarts":  cte("restarts", "created AS"),
 		"downloads": cte("downloads", "\nSELECT"),
 	} {
-		if !strings.Contains(c, "event_time <= "+late) || !strings.Contains(c, "event_date <= toDate("+late) {
-			t.Errorf("%s must read until %s", name, late)
+		// Two plain bounds, not least(): with -to the first is
+		// DateTime('UTC') and now() is in the server timezone.
+		if strings.Contains(c, "least(") || !strings.Contains(c, "event_time <= "+late+" AND event_time <= now()") ||
+			!strings.Contains(c, "event_date <= toDate("+late+", timezone())") {
+			t.Errorf("%s must read until %s, never past now()", name, late)
 		}
+	}
+	if c := cte("downloads", "\nSELECT"); !strings.Contains(c, "error = 0") {
+		t.Error("downloads must leave out failed fetches (error = 0)")
 	}
 	if c := cte("created", "downloads AS"); strings.Contains(c, "toIntervalHour") || !strings.Contains(c, "event_time <= {to:now}") {
 		t.Error("created must stay inside the window")
+	}
+}
+
+// The signal step reports each source to the watchdog and stops when the
+// time budget is spent: it runs before the collectors, but inside -time-budget.
+func TestRunLagSignal_ObservesAndStops(t *testing.T) {
+	var ran, observed []string
+	exec := func(sql string) (string, error) {
+		for _, s := range LagSignalQueries("onprem") {
+			if Apply(s.SQL, Vars{Mode: "onprem"}) == sql {
+				ran = append(ran, s.Name)
+				if s.Name == "replicas" {
+					return "db\tt\tlagging now\t120\t1\n", nil
+				}
+			}
+		}
+		return "", errors.New("Code: 159. TIMEOUT_EXCEEDED")
+	}
+	observe := func(name string, _ time.Duration, _ error) { observed = append(observed, name) }
+	calls := 0
+	stop := func() bool { calls++; return calls > 2 } // budget spent before the third source
+	cands, err := RunLagSignal("onprem", Vars{Mode: "onprem"}, exec, observe, stop)
+	if strings.Join(ran, ",") != "replicas,text_log" {
+		t.Errorf("ran %v", ran)
+	}
+	if strings.Join(observed, ",") != "lag_signal_replicas,lag_signal_text_log" {
+		t.Errorf("observed %v", observed)
+	}
+	if len(cands) != 1 || cands[0].Table != "t" {
+		t.Errorf("cands %+v", cands)
+	}
+	if err == nil || !strings.Contains(err.Error(), "text_log: Code: 159") || !strings.Contains(err.Error(), "TIMEOUT_EXCEEDED; part_log: skipped, time budget spent") {
+		t.Errorf("err %v", err)
 	}
 }
