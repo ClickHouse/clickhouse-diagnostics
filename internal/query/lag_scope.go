@@ -1,6 +1,7 @@
 package query
 
 import (
+	"clickhouse-diagnostic/internal"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -169,25 +170,49 @@ func RunLagSignal(mode string, vars Vars, exec func(string) (string, error),
 	return cands, errors.New(strings.Join(failed, "; "))
 }
 
-// LagScopeUsedInEssential reports whether dir (a queries.<mode> tree)
-// holds an essential-tier `-- needs: lag_scope` collector. When it does not,
-// an essential run has no use for the lag signal and skips it.
-func LagScopeUsedInEssential(dir string) bool {
-	found := false
+// LagScopeUsedInEssential reports whether an essential-tier `-- needs:
+// lag_scope` collector in dir (a queries.<mode> tree) would run on this
+// server. It follows the collection's own selection: a version directory
+// newer than the server does not count, and the highest compatible variant
+// of a file replaces the older ones. When it reports false, an essential
+// run has no use for the lag signal and skips it.
+func LagScopeUsedInEssential(dir string, serverVersion internal.Version) bool {
+	f := NewFinder()
+	type variant struct {
+		version internal.Version
+		root    bool
+		body    string
+	}
+	best := map[string]variant{}
 	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || found || d.IsDir() || !strings.EqualFold(filepath.Ext(p), ".sql") {
+		if err != nil || d.IsDir() || !strings.EqualFold(filepath.Ext(p), ".sql") {
 			return nil
+		}
+		v := variant{root: filepath.Dir(p) == filepath.Clean(dir)}
+		if !v.root {
+			dv, perr := f.parser.ParseVersionFromDirName(filepath.Base(filepath.Dir(p)))
+			if perr != nil || !f.comparer.IsGreaterOrEqual(serverVersion, dv) {
+				return nil
+			}
+			v.version = dv
 		}
 		b, rerr := os.ReadFile(p)
 		if rerr != nil {
 			return nil
 		}
-		if tier, _ := ParseTier(string(b)); tier == TierEssential && NeedsLagScope(string(b)) {
-			found = true
+		v.body = string(b)
+		name := filepath.Base(p)
+		if cur, ok := best[name]; !ok || cur.root || (!v.root && f.comparer.IsGreaterOrEqual(v.version, cur.version)) {
+			best[name] = v
 		}
 		return nil
 	})
-	return found
+	for _, v := range best {
+		if tier, _ := ParseTier(v.body); tier == TierEssential && NeedsLagScope(v.body) {
+			return true
+		}
+	}
+	return false
 }
 
 // backQuoteIfNeed mirrors ClickHouse's: a plain identifier stays as is,
@@ -297,10 +322,11 @@ func ChooseLagTables(explicit [][2]string, cands []LagCandidate, max int) ([]Lag
 // scopeLiteral renders a name as a SQL string literal, or as unhex('…')
 // when the literal would hold a word the safety validator refuses (it scans
 // string literals too): a table called update-history must not make every
-// scoped collector fail.
+// scoped collector fail. The same for a name with braces (events_{tenant}),
+// which the runner would read as an unbound placeholder or expand as one.
 func scopeLiteral(s string) string {
 	lit := sqlString(s)
-	if ValidateQueryContent("SELECT "+lit) != nil {
+	if strings.ContainsAny(s, "{}") || ValidateQueryContent("SELECT "+lit) != nil {
 		return "unhex('" + hex.EncodeToString([]byte(s)) + "')"
 	}
 	return lit

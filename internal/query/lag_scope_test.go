@@ -1,6 +1,7 @@
 package query
 
 import (
+	"clickhouse-diagnostic/internal"
 	"errors"
 	"os"
 	"path/filepath"
@@ -393,7 +394,9 @@ func TestLagSignalQueries_ExistenceAcrossReplicasFirst(t *testing.T) {
 }
 
 // An essential run only uses the lag scope if some essential-tier lag
-// collector exists for the mode; otherwise the signal step is skipped.
+// collector would actually run on this server: version directories newer
+// than the server do not count, and a newer variant of a file replaces the
+// older one, as in the collection itself.
 func TestLagScopeUsedInEssential(t *testing.T) {
 	dir := t.TempDir()
 	write := func(rel, body string) {
@@ -405,20 +408,54 @@ func TestLagScopeUsedInEssential(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	v := func(major, minor int) internal.Version {
+		return internal.Version{Major: major, Minor: minor, Patch: 1, Build: 1}
+	}
 	write("system.a.sql", "-- needs: lag_scope\nSELECT 1")
 	write("system.b.sql", "-- tier: essential\nSELECT 1")
-	if LagScopeUsedInEssential(dir) {
+	if LagScopeUsedInEssential(dir, v(99, 1)) {
 		t.Error("no essential lag collector yet")
 	}
 	write("26.6.1.0/system.c.sql", "-- tier: essential\n-- needs: lag_scope\nSELECT 1")
-	if !LagScopeUsedInEssential(dir) {
-		t.Error("an essential lag collector in a version dir counts")
+	if !LagScopeUsedInEssential(dir, v(26, 6)) {
+		t.Error("26.6 server runs the 26.6 essential lag collector")
 	}
-	if LagScopeUsedInEssential("../../queries.onprem") {
+	if LagScopeUsedInEssential(dir, v(26, 5)) {
+		t.Error("26.5 server never runs the 26.6 directory")
+	}
+	// A newer variant replaces the older file of the same name.
+	write("system.d.sql", "-- tier: essential\n-- needs: lag_scope\nSELECT 1")
+	write("26.6.1.0/system.d.sql", "-- needs: lag_scope\nSELECT 1")
+	if !LagScopeUsedInEssential(dir, v(26, 5)) {
+		t.Error("26.5 server runs the essential root system.d.sql")
+	}
+	if err := os.Remove(filepath.Join(dir, "26.6.1.0/system.c.sql")); err != nil {
+		t.Fatal(err)
+	}
+	if LagScopeUsedInEssential(dir, v(26, 7)) {
+		t.Error("on 26.7 the full-tier 26.6 system.d.sql replaces the essential root one")
+	}
+
+	if LagScopeUsedInEssential("../../queries.onprem", v(99, 1)) {
 		t.Error("onprem ships no essential lag collector today")
 	}
-	if !LagScopeUsedInEssential("../../queries.cloud") {
-		t.Error("cloud ships essential lag collectors")
+	if !LagScopeUsedInEssential("../../queries.cloud", v(26, 6)) || LagScopeUsedInEssential("../../queries.cloud", v(26, 5)) {
+		t.Error("cloud essential lag collectors exist from 26.6 only")
+	}
+}
+
+// A name with braces would be read as an unbound placeholder (or expanded
+// as one) after substitution; it is rendered as unhex('…') too.
+func TestLagScope_BraceNamesAreNotPlaceholders(t *testing.T) {
+	tb := []LagTable{{DB: "db", Table: "events_{tenant}"}, {DB: "db", Table: "w_{to:now}"}}
+	for _, tmpl := range []string{"SELECT 1 WHERE {lag_scope}", "SELECT 1 WHERE {lag_scope_loggers}"} {
+		got := Apply(tmpl, Vars{Mode: "onprem", LagScope: LagScope(tb), LagScopeLoggers: LagScopeLoggers(tb)})
+		if u := UnboundPlaceholders(got); len(u) > 0 {
+			t.Errorf("unbound %v in %s", u, got)
+		}
+		if strings.Contains(got, "{") || strings.Contains(got, "now()") {
+			t.Errorf("brace name leaked or was expanded: %s", got)
+		}
 	}
 }
 
