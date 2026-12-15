@@ -33,9 +33,17 @@ func inWindow(r bundle.Row, col string, now time.Time, loc *time.Location, d tim
 func fmtHour(t time.Time) string { return t.Format("2006-01-02 15:04:05") }
 
 // merges_stalled: an hour on one host with > 100 new parts and no
-// successful merge.
+// successful merge. Cloud collection writes part_log_3_days summed over the
+// replicas (its hostname is empty except on error rows) and the per-replica
+// totals in part_log_by_host_3_days: the test is per replica, so it reads
+// that file when the bundle has it. Bundles without it — onprem, gov, and
+// cloud bundles from before the split — carry the host in part_log_3_days.
 func checkMergesStalled(b *bundle.Bundle, mode string) ([]row, error) {
-	rows, err := b.Rows("system.part_log_3_days")
+	source := "system.part_log_3_days"
+	if b.Has("system.part_log_by_host_3_days") {
+		source = "system.part_log_by_host_3_days"
+	}
+	rows, err := b.Rows(source)
 	if err != nil {
 		return nil, err
 	}

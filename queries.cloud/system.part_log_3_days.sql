@@ -1,4 +1,13 @@
 -- tier: essential
+-- One row per hour, event, table and partition, summed over the replicas.
+-- Keyed by host as well, every table repeats once per replica: three days of a
+-- 30-replica SharedMergeTree cluster were 24 M rows and 7.8 GiB, 17 times the
+-- rows without the host. So the host is kept only where it names something to
+-- act on — a row with an error — and `replicas` counts the hosts that logged the
+-- event (fewer than the cluster has = some replica did not fetch or merge that
+-- table in that hour). The per-replica totals are in
+-- system.part_log_by_host_3_days; one table on one replica, per minute, is in
+-- system.part_log_lag_tables_by_minute for the tables with trouble.
 -- Window: 3 days. part_log records every part event (NewPart, MergeParts, DownloadPart,
 -- RemovePart …) and reaches tens of GiB per week on a busy replica; three days keep a baseline around an incident at a fraction of the scan.
 -- Hourly per host, like the 23.11+ variant (hostName(): part_log has no
@@ -9,7 +18,7 @@ SELECT
     event_type,
     merge_reason,
     partition_id,
-    hostName() AS hostname,
+    if(error != 0, hostName(), '') AS hostname,
     concat(database, '.', table) AS table_name,
     error,
     any(pl.exception) AS exception,
@@ -17,7 +26,8 @@ SELECT
     sum(peak_memory_usage) AS peak_memory_usage,
     sum(duration_ms) AS duration_ms,
     sum(size_in_bytes) AS size_in_bytes,
-    count() as count
+    count() as count,
+    uniqExact(hostName()) AS replicas
 FROM clusterAllReplicas(default, system.part_log) AS pl
 -- part_name is deliberately NOT collected at all, in either form.
 --
@@ -53,4 +63,4 @@ FROM clusterAllReplicas(default, system.part_log) AS pl
 -- the text turned 13 aggregated events into 13 rows — a row-for-row copy of
 -- the source, the same trap part_name had.
 WHERE (event_time > {from:3d} AND event_time <= {to:now})
-GROUP BY ALL
+GROUP BY time, event_type, merge_reason, partition_id, hostname, table_name, error
