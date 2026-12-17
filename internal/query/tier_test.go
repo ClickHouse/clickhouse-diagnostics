@@ -34,7 +34,10 @@ func TestShippedQueryFiles_TiersAreConsistent(t *testing.T) {
 	mustBeEssential := []string{"system.version", "system.metrics", "system.asynchronous_metrics", "system.processes",
 		"system.errors", "system.replicas", "system.replication_queue", "system.distribution_queue", "system.merges", "system.mutations", "system.disks",
 		"system.zookeeper_connection", "system.text_log", "system.error_log_7_days", "system.part_log_3_days",
-		"system.metric_log_7_days", "system.query_log_details_7_days"}
+		"system.metric_log_7_days", "system.query_log_details_7_days",
+		// What named a Keeper-flooding incident on a run that had switched to
+		// essential: the settings layer and who loads Keeper, per minute and component.
+		"system.merge_tree_settings", "system.aggregated_zookeeper_log_by_minute_1_day", "system.aggregated_zookeeper_log_by_hour_2_days"}
 	mustBeFull := []string{"system.tables", "system.columns", "system.parts", "system.detached_parts", "system.clusters", "system.stack_trace"}
 	for _, mode := range []string{"onprem", "cloud", "gov"} {
 		root := "../../queries." + mode
@@ -124,5 +127,25 @@ func TestNeedsLagScope(t *testing.T) {
 	}
 	if NeedsLagScope("SELECT 1 -- needs: lag_scope") || NeedsLagScope("-- needs: keeper\nSELECT 1") {
 		t.Error("false positive")
+	}
+}
+
+// The Keeper by-hour file groups by component and operation over every
+// replica; it took 13 s for two days on a 30-replica cluster. In an essential
+// collection it reads 12 hours, in every mode.
+func TestKeeperByHour_EssentialLookbackIs12h(t *testing.T) {
+	for _, mode := range []string{"onprem", "cloud", "gov"} {
+		path := "../../queries." + mode + "/26.3.1.0/system.aggregated_zookeeper_log_by_hour_2_days.sql"
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := ParseEssentialLookback(string(b))
+		if err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		if d != 12*time.Hour {
+			t.Errorf("%s: essential look-back is %v, want 12h", path, d)
+		}
 	}
 }

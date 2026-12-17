@@ -1,3 +1,4 @@
+-- tier: essential
 -- Keeper requests per minute over the last day: WHEN Keeper got slow, busy or
 -- started failing for this server — the minute of a latency jump, a restart
 -- burst, or traffic collapsing. Built from system.aggregated_zookeeper_log

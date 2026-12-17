@@ -1,3 +1,4 @@
+-- tier: essential
 -- Server-wide MergeTree defaults — see queries.onprem/system.merge_tree_settings.sql
 -- for why the file exists (TOO_MANY_PARTS thresholds, SharedMergeTree
 -- parts_load_batch_size / leader_update_period). ~350 rows.

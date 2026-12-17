@@ -1,3 +1,4 @@
+-- tier: essential
 -- Server-wide MergeTree defaults: the <merge_tree> block of config.xml as the
 -- server resolved it, plus every setting left at its compiled-in default.
 -- system.settings is the session, system.server_settings the process; this is
