@@ -24,6 +24,7 @@ import (
 	"clickhouse-diagnostic/internal/manifest"
 	"clickhouse-diagnostic/internal/query"
 	"clickhouse-diagnostic/internal/runlog"
+	"clickhouse-diagnostic/internal/skillbundle"
 	"clickhouse-diagnostic/internal/upload"
 	"clickhouse-diagnostic/internal/version"
 	"clickhouse-diagnostic/pkg"
@@ -52,6 +53,7 @@ func main() {
 	skipConfigFlag := flag.Bool("skip-config", false, "Skip collecting configuration files")
 	skipArchiveFlag := flag.Bool("skip-archive", false, "Skip creating archive of results and configuration")
 	skipDashboardFlag := flag.Bool("skip-dashboard", false, "Skip generating HTML dashboard")
+	skipSkillFlag := flag.Bool("skip-skill", false, "Do not write the reading guide into the bundle (skills/clickhouse-diagnostic/ and AGENTS.md: the skill an assistant follows to analyse it, reference text and one Python script, nothing collected from the server)")
 	airgapFlag := flag.Bool("airgap", false, "Embed Chart.js in dashboard.html so it opens with no network access (see airgap/README.md)")
 	skipAlertsFlag := flag.Bool("skip-alerts", false, "Skip evaluating alert rules")
 	singleNodeFlag := flag.Bool("single-node", false, "On a SharedMergeTree cluster (cloud_mode = 1), keep -mode onprem collecting THIS node only instead of switching to cloud collection over clusterAllReplicas(default, ...)")
@@ -1089,6 +1091,20 @@ func main() {
 			fmt.Println("Wrote alerts_summary.json (rule outcomes and instance counts; " +
 				"matched rows are never included).")
 		}
+	}
+
+	// The reading guide: the skill that shipped with this binary, so whoever
+	// opens the bundle needs no checkout of the repository and reads it with
+	// the file names and columns of the version that collected it. Before
+	// the execution log, which records it. Never fatal.
+	if *skipSkillFlag {
+		rec.SetMeta("skill", "not included (-skip-skill)")
+	} else if res, err := skillbundle.Write(finalOutputDir); err != nil {
+		fmt.Printf("Warning: the reading guide could not be written into the bundle: %v\n", err)
+		rec.SetMeta("skill", "not included: "+err.Error())
+	} else {
+		rec.SetMeta("skill", fmt.Sprintf("%s/ (%d files, %d KiB) and AGENTS.md — the reading guide for this bundle, as shipped with the tool that collected it; nothing in it comes from the server", skillbundle.Dir, res.Files, res.Bytes/1024))
+		fmt.Printf("Reading guide written: %s/ and AGENTS.md (%d files)\n", skillbundle.Dir, res.Files)
 	}
 
 	// Execution log — last, so it covers every phase above; the archive

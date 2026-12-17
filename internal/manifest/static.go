@@ -291,6 +291,7 @@ func outputs() []Output {
 		{Path: run + "alerts_summary.json", Mode: "0600", InArchive: true, Contents: "rule outcomes and instance counts, never matched rows", When: "alerts ran and no dashboard was written (always in gov)"},
 		{Path: run + "dashboard.html, schema_graph.html", Mode: "0640", InArchive: true, Contents: "self-contained HTML views of the collected data (schema graph includes DDL)", When: "not gov, not -skip-dashboard"},
 		{Path: run + "execution_log.txt", Mode: "0600", InArchive: true, Contents: "per-collector status, timing and server error messages", When: "every run"},
+		{Path: run + "skills/clickhouse-diagnostic/, AGENTS.md", Mode: "0644", InArchive: true, Contents: "the reading guide for the bundle: the clickhouse-diagnostic skill as shipped with the binary (markdown references and one standard-library Python script) and a pointer to it; nothing collected from the server", When: "every run except -skip-skill"},
 		{Path: "<output-dir>/clickhouse_diagnostic_<ts>.tar.gz", Mode: "0600", InArchive: false, Contents: "the bundle to send; with an upload token, also uploaded as <token prefix>/clickhouse_diagnostic_<ts>_<6 hex>.tar.gz", When: "unless -skip-archive or -dry-run"},
 		{Path: "<output-dir>/clickhouse_diagnostic_<ts>_gov_name_mapping.csv", Mode: "0600", InArchive: false,
 			Contents: "database/table name → hash mapping; stays with the customer", When: "gov"},

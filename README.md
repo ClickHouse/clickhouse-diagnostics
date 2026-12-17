@@ -202,7 +202,7 @@ Details: [docs/modes.md](docs/modes.md).
 | `-salt` | Gov-mode hashing salt |
 | `-airgap` | A dashboard that opens without internet |
 | `-upload <token>\|@file` | Upload the bundle to the S3 location in an upload token from ClickHouse support (or set `CLICKHOUSE_DIAG_UPLOAD`); off without a token ([details](#sending-the-bundle-to-clickhouse-support)) |
-| `-skip-config`, `-skip-alerts`, `-skip-dashboard`, `-skip-archive` | Leave a step out |
+| `-skip-config`, `-skip-alerts`, `-skip-dashboard`, `-skip-archive`, `-skip-skill` | Leave a step out (`-skip-skill`: the reading guide in `skills/clickhouse-diagnostic/` and `AGENTS.md`) |
 
 Every flag: `./clickhouse-diagnostic -help`, or [docs/running.md](docs/running.md#command-line-flags).
 </details>

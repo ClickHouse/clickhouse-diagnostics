@@ -20838,6 +20838,13 @@
       "when": "every run"
     },
     {
+      "path": "<output-dir>/clickhouse_diagnostic_<YYYYMMDD_HHMMSS>/skills/clickhouse-diagnostic/, AGENTS.md",
+      "mode": "0644",
+      "in_archive": true,
+      "contents": "the reading guide for the bundle: the clickhouse-diagnostic skill as shipped with the binary (markdown references and one standard-library Python script) and a pointer to it; nothing collected from the server",
+      "when": "every run except -skip-skill"
+    },
+    {
       "path": "<output-dir>/clickhouse_diagnostic_<ts>.tar.gz",
       "mode": "0600",
       "in_archive": false,
@@ -21188,6 +21195,11 @@
       "name": "-skip-dashboard",
       "default": "false",
       "usage": "Skip generating HTML dashboard"
+    },
+    {
+      "name": "-skip-skill",
+      "default": "false",
+      "usage": "Do not write the reading guide into the bundle (skills/clickhouse-diagnostic/ and AGENTS.md: the skill an assistant follows to analyse it, reference text and one Python script, nothing collected from the server)"
     },
     {
       "name": "-tables",
