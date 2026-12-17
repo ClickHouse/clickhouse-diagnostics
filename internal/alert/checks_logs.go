@@ -38,14 +38,29 @@ func fmtHour(t time.Time) string { return t.Format("2006-01-02 15:04:05") }
 // totals in part_log_by_host_3_days: the test is per replica, so it reads
 // that file when the bundle has it. Bundles without it — onprem, gov, and
 // cloud bundles from before the split — carry the host in part_log_3_days.
+// A summed part_log_3_days (its rows have `replicas`) without the per-replica
+// file cannot answer: one replica's merge would hide its stalled peer. That
+// is the per-replica file not collected, never a clean result.
 func checkMergesStalled(b *bundle.Bundle, mode string) ([]row, error) {
+	const perHost = "system.part_log_by_host_3_days"
 	source := "system.part_log_3_days"
-	if b.Has("system.part_log_by_host_3_days") {
-		source = "system.part_log_by_host_3_days"
+	if b.Has(perHost) {
+		source = perHost
 	}
 	rows, err := b.Rows(source)
 	if err != nil {
 		return nil, err
+	}
+	if source != perHost {
+		for _, r := range rows {
+			if _, summed := r["replicas"]; summed {
+				_, err := b.Rows(perHost) // NotCollected, with the collector's own reason when it failed or was skipped
+				if err == nil {
+					err = &bundle.NotCollected{Collector: perHost, State: "not collected"}
+				}
+				return nil, err
+			}
+		}
 	}
 	now, loc, err := serverClock(b)
 	if err != nil {

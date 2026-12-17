@@ -37,7 +37,8 @@ tags:
 # Evaluated by the Go check over the files already collected (no second
 # query to the server). In cloud collection part_log_3_days is summed over the
 # replicas, so the check reads the per-replica file part_log_by_host_3_days
-# when the bundle has it, and part_log_3_days otherwise. query: below is the same test in SQL, for the
+# when the bundle has it, and part_log_3_days otherwise. A summed
+# part_log_3_days without the per-replica file is reported as not collected. query: below is the same test in SQL, for the
 # customer to run live; the check mirrors it.
 check: go:merges_stalled
 source:

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "tool": "clickhouse-diagnostic",
-  "inputs_sha256": "45d6f2abf0b5b09ad4fe185e902a701251feb64ab66e55e7dfaa93c2e16bc9f4",
+  "inputs_sha256": "fd4e3b40e0a9b586044b004874dae3f35a687ad9eefdda781ecfd31ef750c972",
   "scope": [
     "Every statement sent to ClickHouse is a read-only SELECT (or EXPLAIN ESTIMATE in -dry-run), validated before sending (no ';', no DML/DDL keyword) and sent with readonly=1.",
     "Only tables of the system database are queried; no customer table is ever selected.",
@@ -20046,7 +20046,7 @@
       "severity": "warning",
       "file": "alerts/merges_stalled.yaml",
       "applies_from": "22.8.0.0",
-      "sha256": "f86923dd227b2a5e98b1475590ae15ac5de8c6e687be43f75a84e8a8456ee5a3",
+      "sha256": "efaa6ea42d41bf8cf931ce75c9c58dd0067a3d55802189416068556bdc705e71",
       "modes": [
         "cloud",
         "onprem",
