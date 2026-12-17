@@ -2,7 +2,6 @@
 
 # Variables
 BINARY_NAME=clickhouse-diagnostic
-GO_FILES=$(shell find . -name "*.go" -type f)
 BUILD_DIR=./bin
 CMD_DIR=./cmd
 DIST_DIR=./dist
@@ -24,11 +23,15 @@ deps:
 	go mod tidy
 	@echo "Dependencies downloaded and tidied"
 
-# Build the application
+# Build the application.
+# Always invoke `go build` rather than guarding it with a file target whose
+# prerequisites list only Go sources: the binary also carries //go:embed inputs
+# (skills/clickhouse-diagnostic/, internal/dashboard/assets/) that are not .go
+# files, so a prerequisite list would leave `make build` reusing a binary with a
+# stale embedded skill. Go's build cache already tracks embedded files, so a
+# no-op rebuild is a cache hit and costs well under a second.
 .PHONY: build
-build: $(BUILD_DIR)/$(BINARY_NAME)
-
-$(BUILD_DIR)/$(BINARY_NAME): $(GO_FILES) go.mod go.sum
+build:
 	@mkdir -p $(BUILD_DIR)
 	go build -o $(BUILD_DIR)/$(BINARY_NAME) $(CMD_DIR)
 	@echo "Built $(BINARY_NAME) successfully"
