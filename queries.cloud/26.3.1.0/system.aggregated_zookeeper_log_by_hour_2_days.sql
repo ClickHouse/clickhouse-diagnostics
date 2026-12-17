@@ -1,3 +1,5 @@
+-- tier: essential
+-- essential-lookback: 12h
 -- Keeper requests per hour, ClickHouse component and operation over the last
 -- two days, across every replica: WHO in the server is loading Keeper, with
 -- what, and how slowly. system.aggregated_zookeeper_log (on by default since
