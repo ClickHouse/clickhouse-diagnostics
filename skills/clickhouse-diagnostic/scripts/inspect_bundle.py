@@ -287,6 +287,11 @@ def line_count(path: str) -> int:
 def inventory(base: str):
     files = []
     for root, _dirs, names in os.walk(base):
+        # The reading guide the tool writes into every bundle (this skill and
+        # AGENTS.md) is not evidence: keep it out of the inventory.
+        if root == base:
+            _dirs[:] = [d for d in _dirs if d != "skills"]
+            names = [n for n in names if n != "AGENTS.md"]
         for n in sorted(names):
             p = os.path.join(root, n)
             rel = os.path.relpath(p, base)

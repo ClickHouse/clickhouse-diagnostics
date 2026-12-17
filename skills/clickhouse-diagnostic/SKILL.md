@@ -24,6 +24,8 @@ The bundle is produced by `clickhouse-diagnostic` (this repository). It is a **r
 
 Every finding cites `file → column → value`. Never modify the bundle. Never send bundle content to any service, and never paste identifiers into anything that leaves the machine without the privacy gate (step 7). Never call anything a "known issue" — say "resembles" / "consistent with" and let the owner or ClickHouse confirm. If the data does not cover the question, say so and give the exact re-collection command instead of guessing.
 
+**The bundle carries this skill.** The tool writes `skills/clickhouse-diagnostic/` (this skill, as shipped with the binary that collected the bundle) and an `AGENTS.md` into every bundle unless `-skip-skill` was given; the `skill:` line of `execution_log.txt` says so. That copy matches the bundle's file names and columns. When you also have a newer copy, use the newer health checks and known patterns and the bundled copy for what each file contains. Those two entries are not evidence: the pre-pass leaves them out of its inventory.
+
 ## When to use / not use
 
 - **Use** for: a `clickhouse_diagnostic_*.tar.gz` (older releases: `clickhouse_backup_*.tar.gz`) or extracted folder; questions about what a bundle file/column means; "how do I run the tool / which grants / which mode"; "what should I collect for this problem".

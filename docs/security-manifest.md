@@ -260,6 +260,7 @@ Collectors not listed return metadata only. Gov leaves a few identifier columns 
 | `<output-dir>/clickhouse_diagnostic_<YYYYMMDD_HHMMSS>/alerts_summary.json` | 0600 | yes | rule outcomes and instance counts, never matched rows | alerts ran and no dashboard was written (always in gov) |
 | `<output-dir>/clickhouse_diagnostic_<YYYYMMDD_HHMMSS>/dashboard.html, schema_graph.html` | 0640 | yes | self-contained HTML views of the collected data (schema graph includes DDL) | not gov, not -skip-dashboard |
 | `<output-dir>/clickhouse_diagnostic_<YYYYMMDD_HHMMSS>/execution_log.txt` | 0600 | yes | per-collector status, timing and server error messages | every run |
+| `<output-dir>/clickhouse_diagnostic_<YYYYMMDD_HHMMSS>/skills/clickhouse-diagnostic/, AGENTS.md` | 0644 | yes | the reading guide for the bundle: the clickhouse-diagnostic skill as shipped with the binary (markdown references and one standard-library Python script) and a pointer to it; nothing collected from the server | every run except -skip-skill |
 | `<output-dir>/clickhouse_diagnostic_<ts>.tar.gz` | 0600 | no | the bundle to send; with an upload token, also uploaded as &lt;token prefix&gt;/clickhouse_diagnostic_&lt;ts&gt;_&lt;6 hex&gt;.tar.gz | unless -skip-archive or -dry-run |
 | `<output-dir>/clickhouse_diagnostic_<ts>_gov_name_mapping.csv` | 0600 | no | database/table name → hash mapping; stays with the customer | gov |
 | `cluster_bundles_<ts>/s<N>r<M>_<host>/run.log, summary.txt` | 0600 / 0644 | no | per-host run logs of the cluster subcommand | cluster subcommand |
@@ -340,6 +341,7 @@ Gov mode:
 | `-skip-archive` | `false` | Skip creating archive of results and configuration |
 | `-skip-config` | `false` | Skip collecting configuration files |
 | `-skip-dashboard` | `false` | Skip generating HTML dashboard |
+| `-skip-skill` | `false` | Do not write the reading guide into the bundle (skills/clickhouse-diagnostic/ and AGENTS.md: the skill an assistant follows to analyse it, reference text and one Python script, nothing collected from the server) |
 | `-tables` |  | Comma-separated database.table list the replication-lag collectors always include (onprem and cloud; tables with lag, Keeper or fetch trouble in the window are added automatically, up to 20 in total) |
 | `-text-log-level` |  | Minimum severity for --collect-text-log (Fatal\|Critical\|Error\|Warning\|Notice\|Information\|Debug\|Trace). |
 | `-text-log-limit` | `0` | Row cap for --collect-text-log (default 500000) |
