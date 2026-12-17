@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "tool": "clickhouse-diagnostic",
-  "inputs_sha256": "95a8ceae16a9e3b964fa6a138c80d9fcbc8a2d7b729c4868de8f2f64f4d769cf",
+  "inputs_sha256": "28cb46579de28f349a40eb7553e78a96ecf0b715620bb5c2500f6e5a159baa09",
   "scope": [
     "Every statement sent to ClickHouse is a read-only SELECT (or EXPLAIN ESTIMATE in -dry-run), validated before sending (no ';', no DML/DDL keyword) and sent with readonly=1.",
     "Only tables of the system database are queried; no customer table is ever selected.",
@@ -5962,6 +5962,7 @@
           "table": "system.part_log",
           "collectors": [
             "system.part_log_3_days",
+            "system.part_log_by_host_3_days",
             "system.part_log_lag_tables_by_minute",
             "system.part_log_propagation_lag_tables"
           ]
@@ -8772,7 +8773,7 @@
               "file": "queries.cloud/system.part_log_3_days.sql",
               "applies_from": "22.8.0.0",
               "applies_before": "23.11.1.0",
-              "sha256": "e8dc00ebb94d35912bca40eef7316910abeb759f93e088253fb7ffab4eb63a70",
+              "sha256": "f8cf8ea5673724b515607c8155d8b0d33982dd9e4826a32c973a33903d413ac9",
               "tier": "essential",
               "tables": [
                 "system.part_log"
@@ -8794,6 +8795,155 @@
                 {
                   "name": "partition_id",
                   "class": "identifier"
+                },
+                {
+                  "name": "hostname",
+                  "expr": "if(error != 0, hostName(), '')",
+                  "class": "identifier"
+                },
+                {
+                  "name": "table_name",
+                  "expr": "concat(database, '.', table)",
+                  "class": "identifier"
+                },
+                {
+                  "name": "error",
+                  "class": "metadata"
+                },
+                {
+                  "name": "exception",
+                  "expr": "any(pl.exception)",
+                  "class": "free_text"
+                },
+                {
+                  "name": "distinct_exceptions",
+                  "expr": "uniqExact(pl.exception)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "peak_memory_usage",
+                  "expr": "sum(peak_memory_usage)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "duration_ms",
+                  "expr": "sum(duration_ms)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "size_in_bytes",
+                  "expr": "sum(size_in_bytes)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "count",
+                  "expr": "count()",
+                  "class": "metadata"
+                },
+                {
+                  "name": "replicas",
+                  "expr": "uniqExact(hostName())",
+                  "class": "metadata"
+                }
+              ],
+              "sql": "-- tier: essential\n-- One row per hour, event, table and partition, summed over the replicas.\n-- Keyed by host as well, every table repeats once per replica: three days of a\n-- 30-replica SharedMergeTree cluster were 24 M rows and 7.8 GiB, 17 times the\n-- rows without the host. So the host is kept only where it names something to\n-- act on — a row with an error — and `replicas` counts the hosts that logged the\n-- event (fewer than the cluster has = some replica did not fetch or merge that\n-- table in that hour). The per-replica totals are in\n-- system.part_log_by_host_3_days; one table on one replica, per minute, is in\n-- system.part_log_lag_tables_by_minute for the tables with trouble.\n-- Window: 3 days. part_log records every part event (NewPart, MergeParts, DownloadPart,\n-- RemovePart …) and reaches tens of GiB per week on a busy replica; three days keep a baseline around an incident at a fraction of the scan.\n-- Hourly per host, like the 23.11+ variant (hostName(): part_log has no\n-- hostname column before 23.11), so the alert checks read the same shape\n-- on every version.\nSELECT\n    toStartOfInterval(event_time, toIntervalHour(1)) AS time,\n    event_type,\n    merge_reason,\n    partition_id,\n    if(error != 0, hostName(), '') AS hostname,\n    concat(database, '.', table) AS table_name,\n    error,\n    any(pl.exception) AS exception,\n    uniqExact(pl.exception) AS distinct_exceptions,\n    sum(peak_memory_usage) AS peak_memory_usage,\n    sum(duration_ms) AS duration_ms,\n    sum(size_in_bytes) AS size_in_bytes,\n    count() as count,\n    uniqExact(hostName()) AS replicas\nFROM clusterAllReplicas(default, system.part_log) AS pl\n-- part_name is deliberately NOT collected at all, in either form.\n--\n-- As a GROUP BY key it is fatal: it is unique per part, so keying on it turns\n-- this \"aggregate\" into a row-for-row copy of system.part_log (868 rows for\n-- 868 events on a toy dataset; millions over 7 days of production). That is\n-- the regression this file exists to avoid, so do not add it back as a key.\n--\n-- Sampled with any(part_name) it is merely useless: one arbitrary part out of\n-- however many the group covers, with nothing to say why that one was picked.\n-- It is not a handle you can troubleshoot from. The useful grain is\n-- bucket x table x event_type x merge_reason x partition x error, and\n-- partition_id is the identifier to follow up on.\n-- distinct_exceptions is the denominator for any(exception). Because the\n-- error code IS a group key, every row in a group shares it, so the sampled\n-- message is representative rather than arbitrary — but the text still varies\n-- with whatever identifier it embeds, and one message cannot say whether it\n-- stands for 1 failure or 400 identical ones. uniqExact gives that in a single\n-- integer, with no extra rows: 40 events / 1 distinct message is one recurring\n-- fault, 40 / 40 is forty different ones that happen to share a code.\n--\n-- any()/uniqExact() read the column through the `pl.` table alias on purpose.\n-- `any(exception) AS exception` puts `exception` in the query's alias scope,\n-- and aliases are global, so a bare `uniqExact(exception)` resolves to that\n-- aggregate rather than the column and the server rejects the query outright:\n-- \"Aggregate function any(exception) AS exception is found inside another\n-- aggregate function\" (ILLEGAL_AGGREGATION 184, hit on 26.7). Reordering the\n-- projection does not help. Qualifying sidesteps the alias entirely; verified\n-- on 22.8.21.38, 23.7.5.30 and 26.7.5.10.\n--\n-- Deliberately NOT a group key. Verified on 26.7: 8 UNKNOWN_DATABASE events\n-- produced 8 distinct messages (each names its own database), and grouping on\n-- the text turned 13 aggregated events into 13 rows — a row-for-row copy of\n-- the source, the same trap part_name had.\nWHERE (event_time > now() - INTERVAL 3 DAY AND event_time <= now())\nGROUP BY time, event_type, merge_reason, partition_id, hostname, table_name, error"
+            },
+            {
+              "file": "queries.cloud/23.11.1.0/system.part_log_3_days.sql",
+              "applies_from": "23.11.1.0",
+              "sha256": "f69a56843542b55b50048ee49803a2748b73be2b46a5566f8cca2f461f32b07b",
+              "tier": "essential",
+              "tables": [
+                "system.part_log"
+              ],
+              "output_columns": [
+                {
+                  "name": "time",
+                  "expr": "toStartOfInterval(event_time, toIntervalHour(1))",
+                  "class": "metadata"
+                },
+                {
+                  "name": "event_type",
+                  "class": "metadata"
+                },
+                {
+                  "name": "merge_reason",
+                  "class": "metadata"
+                },
+                {
+                  "name": "partition_id",
+                  "class": "identifier"
+                },
+                {
+                  "name": "hostname",
+                  "expr": "if(error != 0, pl.hostname, '')",
+                  "class": "identifier"
+                },
+                {
+                  "name": "table_name",
+                  "expr": "concat(database, '.', table)",
+                  "class": "identifier"
+                },
+                {
+                  "name": "error",
+                  "class": "metadata"
+                },
+                {
+                  "name": "exception",
+                  "expr": "any(pl.exception)",
+                  "class": "free_text"
+                },
+                {
+                  "name": "distinct_exceptions",
+                  "expr": "uniqExact(pl.exception)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "peak_memory_usage",
+                  "expr": "sum(peak_memory_usage)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "duration_ms",
+                  "expr": "sum(duration_ms)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "size_in_bytes",
+                  "expr": "sum(size_in_bytes)",
+                  "class": "metadata"
+                },
+                {
+                  "name": "count",
+                  "expr": "count()",
+                  "class": "metadata"
+                },
+                {
+                  "name": "replicas",
+                  "expr": "uniqExact(pl.hostname)",
+                  "class": "metadata"
+                }
+              ],
+              "sql": "-- tier: essential\n-- One row per hour, event, table and partition, summed over the replicas.\n-- Keyed by host as well, every table repeats once per replica: three days of a\n-- 30-replica SharedMergeTree cluster were 24 M rows and 7.8 GiB, 17 times the\n-- rows without the host. So the host is kept only where it names something to\n-- act on — a row with an error — and `replicas` counts the hosts that logged the\n-- event (fewer than the cluster has = some replica did not fetch or merge that\n-- table in that hour). The per-replica totals are in\n-- system.part_log_by_host_3_days; one table on one replica, per minute, is in\n-- system.part_log_lag_tables_by_minute for the tables with trouble.\n-- Window: 3 days. part_log records every part event (NewPart, MergeParts, DownloadPart,\n-- RemovePart …) and reaches tens of GiB per week on a busy replica; three days keep a baseline around an incident at a fraction of the scan.\nSELECT\n    toStartOfInterval(event_time, toIntervalHour(1)) AS time,\n    event_type,\n    merge_reason,\n    partition_id,\n    if(error != 0, pl.hostname, '') AS hostname,\n    concat(database, '.', table) AS table_name,\n    error,\n    any(pl.exception) AS exception,\n    uniqExact(pl.exception) AS distinct_exceptions,\n    sum(peak_memory_usage) AS peak_memory_usage,\n    sum(duration_ms) AS duration_ms,\n    sum(size_in_bytes) AS size_in_bytes,\n    count() as count,\n    uniqExact(pl.hostname) AS replicas\nFROM clusterAllReplicas(default, system.part_log) AS pl\n-- part_name is deliberately NOT collected at all, in either form.\n--\n-- As a GROUP BY key it is fatal: it is unique per part, so keying on it turns\n-- this \"aggregate\" into a row-for-row copy of system.part_log (868 rows for\n-- 868 events on a toy dataset; millions over 7 days of production). That is\n-- the regression this file exists to avoid, so do not add it back as a key.\n--\n-- Sampled with any(part_name) it is merely useless: one arbitrary part out of\n-- however many the group covers, with nothing to say why that one was picked.\n-- It is not a handle you can troubleshoot from. The useful grain is\n-- bucket x table x event_type x merge_reason x partition x error, and\n-- partition_id is the identifier to follow up on.\n-- distinct_exceptions is the denominator for any(exception). Because the\n-- error code IS a group key, every row in a group shares it, so the sampled\n-- message is representative rather than arbitrary — but the text still varies\n-- with whatever identifier it embeds, and one message cannot say whether it\n-- stands for 1 failure or 400 identical ones. uniqExact gives that in a single\n-- integer, with no extra rows: 40 events / 1 distinct message is one recurring\n-- fault, 40 / 40 is forty different ones that happen to share a code.\n--\n-- any()/uniqExact() read the column through the `pl.` table alias on purpose.\n-- `any(exception) AS exception` puts `exception` in the query's alias scope,\n-- and aliases are global, so a bare `uniqExact(exception)` resolves to that\n-- aggregate rather than the column and the server rejects the query outright:\n-- \"Aggregate function any(exception) AS exception is found inside another\n-- aggregate function\" (ILLEGAL_AGGREGATION 184, hit on 26.7). Reordering the\n-- projection does not help. Qualifying sidesteps the alias entirely; verified\n-- on 22.8.21.38, 23.7.5.30 and 26.7.5.10.\n--\n-- Deliberately NOT a group key. Verified on 26.7: 8 UNKNOWN_DATABASE events\n-- produced 8 distinct messages (each names its own database), and grouping on\n-- the text turned 13 aggregated events into 13 rows — a row-for-row copy of\n-- the source, the same trap part_name had.\nWHERE (event_time > now() - INTERVAL 3 DAY AND event_time <= now())\nGROUP BY time, event_type, merge_reason, partition_id, hostname, table_name, error"
+            }
+          ]
+        },
+        {
+          "name": "system.part_log_by_host_3_days",
+          "variants": [
+            {
+              "file": "queries.cloud/system.part_log_by_host_3_days.sql",
+              "applies_from": "22.8.0.0",
+              "sha256": "f79739e729d26b0abe4f992f73a12ae37b1b9d32d80f48b2e15a1047a1dfb876",
+              "tier": "essential",
+              "tables": [
+                "system.part_log"
+              ],
+              "output_columns": [
+                {
+                  "name": "time",
+                  "expr": "toStartOfInterval(event_time, toIntervalHour(1))",
+                  "class": "metadata"
                 },
                 {
                   "name": "hostname",
@@ -8801,62 +8951,6 @@
                   "class": "identifier"
                 },
                 {
-                  "name": "table_name",
-                  "expr": "concat(database, '.', table)",
-                  "class": "identifier"
-                },
-                {
-                  "name": "error",
-                  "class": "metadata"
-                },
-                {
-                  "name": "exception",
-                  "expr": "any(pl.exception)",
-                  "class": "free_text"
-                },
-                {
-                  "name": "distinct_exceptions",
-                  "expr": "uniqExact(pl.exception)",
-                  "class": "metadata"
-                },
-                {
-                  "name": "peak_memory_usage",
-                  "expr": "sum(peak_memory_usage)",
-                  "class": "metadata"
-                },
-                {
-                  "name": "duration_ms",
-                  "expr": "sum(duration_ms)",
-                  "class": "metadata"
-                },
-                {
-                  "name": "size_in_bytes",
-                  "expr": "sum(size_in_bytes)",
-                  "class": "metadata"
-                },
-                {
-                  "name": "count",
-                  "expr": "count()",
-                  "class": "metadata"
-                }
-              ],
-              "sql": "-- tier: essential\n-- Window: 3 days. part_log records every part event (NewPart, MergeParts, DownloadPart,\n-- RemovePart …) and reaches tens of GiB per week on a busy replica; three days keep a baseline around an incident at a fraction of the scan.\n-- Hourly per host, like the 23.11+ variant (hostName(): part_log has no\n-- hostname column before 23.11), so the alert checks read the same shape\n-- on every version.\nSELECT\n    toStartOfInterval(event_time, toIntervalHour(1)) AS time,\n    event_type,\n    merge_reason,\n    partition_id,\n    hostName() AS hostname,\n    concat(database, '.', table) AS table_name,\n    error,\n    any(pl.exception) AS exception,\n    uniqExact(pl.exception) AS distinct_exceptions,\n    sum(peak_memory_usage) AS peak_memory_usage,\n    sum(duration_ms) AS duration_ms,\n    sum(size_in_bytes) AS size_in_bytes,\n    count() as count\nFROM clusterAllReplicas(default, system.part_log) AS pl\n-- part_name is deliberately NOT collected at all, in either form.\n--\n-- As a GROUP BY key it is fatal: it is unique per part, so keying on it turns\n-- this \"aggregate\" into a row-for-row copy of system.part_log (868 rows for\n-- 868 events on a toy dataset; millions over 7 days of production). That is\n-- the regression this file exists to avoid, so do not add it back as a key.\n--\n-- Sampled with any(part_name) it is merely useless: one arbitrary part out of\n-- however many the group covers, with nothing to say why that one was picked.\n-- It is not a handle you can troubleshoot from. The useful grain is\n-- bucket x table x event_type x merge_reason x partition x error, and\n-- partition_id is the identifier to follow up on.\n-- distinct_exceptions is the denominator for any(exception). Because the\n-- error code IS a group key, every row in a group shares it, so the sampled\n-- message is representative rather than arbitrary — but the text still varies\n-- with whatever identifier it embeds, and one message cannot say whether it\n-- stands for 1 failure or 400 identical ones. uniqExact gives that in a single\n-- integer, with no extra rows: 40 events / 1 distinct message is one recurring\n-- fault, 40 / 40 is forty different ones that happen to share a code.\n--\n-- any()/uniqExact() read the column through the `pl.` table alias on purpose.\n-- `any(exception) AS exception` puts `exception` in the query's alias scope,\n-- and aliases are global, so a bare `uniqExact(exception)` resolves to that\n-- aggregate rather than the column and the server rejects the query outright:\n-- \"Aggregate function any(exception) AS exception is found inside another\n-- aggregate function\" (ILLEGAL_AGGREGATION 184, hit on 26.7). Reordering the\n-- projection does not help. Qualifying sidesteps the alias entirely; verified\n-- on 22.8.21.38, 23.7.5.30 and 26.7.5.10.\n--\n-- Deliberately NOT a group key. Verified on 26.7: 8 UNKNOWN_DATABASE events\n-- produced 8 distinct messages (each names its own database), and grouping on\n-- the text turned 13 aggregated events into 13 rows — a row-for-row copy of\n-- the source, the same trap part_name had.\nWHERE (event_time > now() - INTERVAL 3 DAY AND event_time <= now())\nGROUP BY ALL"
-            },
-            {
-              "file": "queries.cloud/23.11.1.0/system.part_log_3_days.sql",
-              "applies_from": "23.11.1.0",
-              "sha256": "fc94069fd5a40022357de50b02f3e83b5854c7b10b0c5bea029881cceaccec1f",
-              "tier": "essential",
-              "tables": [
-                "system.part_log"
-              ],
-              "output_columns": [
-                {
-                  "name": "time",
-                  "expr": "toStartOfInterval(event_time, toIntervalHour(1))",
-                  "class": "metadata"
-                },
-                {
                   "name": "event_type",
                   "class": "metadata"
                 },
@@ -8865,30 +8959,12 @@
                   "class": "metadata"
                 },
                 {
-                  "name": "partition_id",
-                  "class": "identifier"
-                },
-                {
-                  "name": "hostname",
-                  "class": "identifier"
-                },
-                {
-                  "name": "table_name",
-                  "expr": "concat(database, '.', table)",
-                  "class": "identifier"
-                },
-                {
                   "name": "error",
                   "class": "metadata"
                 },
                 {
-                  "name": "exception",
-                  "expr": "any(pl.exception)",
-                  "class": "free_text"
-                },
-                {
-                  "name": "distinct_exceptions",
-                  "expr": "uniqExact(pl.exception)",
+                  "name": "tables",
+                  "expr": "uniqExact(database, table)",
                   "class": "metadata"
                 },
                 {
@@ -8912,7 +8988,7 @@
                   "class": "metadata"
                 }
               ],
-              "sql": "-- tier: essential\n-- Window: 3 days. part_log records every part event (NewPart, MergeParts, DownloadPart,\n-- RemovePart …) and reaches tens of GiB per week on a busy replica; three days keep a baseline around an incident at a fraction of the scan.\nSELECT\n    toStartOfInterval(event_time, toIntervalHour(1)) AS time,\n    event_type,\n    merge_reason,\n    partition_id,\n    hostname,\n    concat(database, '.', table) AS table_name,\n    error,\n    any(pl.exception) AS exception,\n    uniqExact(pl.exception) AS distinct_exceptions,\n    sum(peak_memory_usage) AS peak_memory_usage,\n    sum(duration_ms) AS duration_ms,\n    sum(size_in_bytes) AS size_in_bytes,\n    count() as count\nFROM clusterAllReplicas(default, system.part_log) AS pl\n-- part_name is deliberately NOT collected at all, in either form.\n--\n-- As a GROUP BY key it is fatal: it is unique per part, so keying on it turns\n-- this \"aggregate\" into a row-for-row copy of system.part_log (868 rows for\n-- 868 events on a toy dataset; millions over 7 days of production). That is\n-- the regression this file exists to avoid, so do not add it back as a key.\n--\n-- Sampled with any(part_name) it is merely useless: one arbitrary part out of\n-- however many the group covers, with nothing to say why that one was picked.\n-- It is not a handle you can troubleshoot from. The useful grain is\n-- bucket x table x event_type x merge_reason x partition x error, and\n-- partition_id is the identifier to follow up on.\n-- distinct_exceptions is the denominator for any(exception). Because the\n-- error code IS a group key, every row in a group shares it, so the sampled\n-- message is representative rather than arbitrary — but the text still varies\n-- with whatever identifier it embeds, and one message cannot say whether it\n-- stands for 1 failure or 400 identical ones. uniqExact gives that in a single\n-- integer, with no extra rows: 40 events / 1 distinct message is one recurring\n-- fault, 40 / 40 is forty different ones that happen to share a code.\n--\n-- any()/uniqExact() read the column through the `pl.` table alias on purpose.\n-- `any(exception) AS exception` puts `exception` in the query's alias scope,\n-- and aliases are global, so a bare `uniqExact(exception)` resolves to that\n-- aggregate rather than the column and the server rejects the query outright:\n-- \"Aggregate function any(exception) AS exception is found inside another\n-- aggregate function\" (ILLEGAL_AGGREGATION 184, hit on 26.7). Reordering the\n-- projection does not help. Qualifying sidesteps the alias entirely; verified\n-- on 22.8.21.38, 23.7.5.30 and 26.7.5.10.\n--\n-- Deliberately NOT a group key. Verified on 26.7: 8 UNKNOWN_DATABASE events\n-- produced 8 distinct messages (each names its own database), and grouping on\n-- the text turned 13 aggregated events into 13 rows — a row-for-row copy of\n-- the source, the same trap part_name had.\nWHERE (event_time > now() - INTERVAL 3 DAY AND event_time <= now())\nGROUP BY ALL"
+              "sql": "-- tier: essential\n-- part_log per replica: one row per hour, replica, event, merge reason and\n-- error, summed over the tables. The companion of system.part_log_3_days,\n-- which in cloud collection is summed over the replicas — together they are a\n-- twentieth of the per-table-per-replica file and keep both views: which table\n-- (there) and which replica (here). merges_stalled reads this file: new parts\n-- with no successful merge is a per-replica test.\n--   tables   distinct tables behind the row\n-- Window: 3 days, the same as system.part_log_3_days.\nSELECT\n    toStartOfInterval(event_time, toIntervalHour(1)) AS time,\n    hostName() AS hostname,\n    event_type,\n    merge_reason,\n    error,\n    uniqExact(database, table) AS tables,\n    sum(peak_memory_usage) AS peak_memory_usage,\n    sum(duration_ms) AS duration_ms,\n    sum(size_in_bytes) AS size_in_bytes,\n    count() AS count\nFROM clusterAllReplicas(default, system.part_log) AS pl\nWHERE (event_time > now() - INTERVAL 3 DAY AND event_time <= now())\nGROUP BY time, hostname, event_type, merge_reason, error"
             }
           ]
         },
@@ -19970,7 +20046,7 @@
       "severity": "warning",
       "file": "alerts/merges_stalled.yaml",
       "applies_from": "22.8.0.0",
-      "sha256": "7ccac1701f41053aa8e8d56fec4b9d15aa2c2c29fe8a0db2c93626d90481293a",
+      "sha256": "efaa6ea42d41bf8cf931ce75c9c58dd0067a3d55802189416068556bdc705e71",
       "modes": [
         "cloud",
         "onprem",

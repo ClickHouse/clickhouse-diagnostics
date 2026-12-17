@@ -584,3 +584,53 @@ func TestEvalFile_NoBundleRunsTheQueryLive(t *testing.T) {
 		t.Fatalf("sent=%d result=%+v", sent, r)
 	}
 }
+
+// Cloud collection writes part_log per table, summed over the replicas, and a
+// second file per replica. merges_stalled is a per-replica test: it reads the
+// per-replica file when the bundle has one.
+func TestCheck_MergesStalled_ReadsPerHostFile(t *testing.T) {
+	h := hoursBack(1)
+	b := fixture(t, map[string][]row{
+		"system.part_log_3_days": {
+			{"time": h, "hostname": "", "event_type": "NewPart", "error": 0, "count": "202", "replicas": "2"},
+			{"time": h, "hostname": "", "event_type": "MergeParts", "error": 0, "count": "1", "replicas": "1"},
+			{"time": h, "hostname": "h1", "event_type": "MergeParts", "error": 241, "count": "51", "replicas": "1"},
+		},
+		"system.part_log_by_host_3_days": {
+			{"time": h, "hostname": "h1", "event_type": "NewPart", "error": 0, "count": "101"},
+			{"time": h, "hostname": "h1", "event_type": "MergeParts", "error": 241, "count": "51"},
+			{"time": h, "hostname": "h2", "event_type": "NewPart", "error": 0, "count": "101"},
+			{"time": h, "hostname": "h2", "event_type": "MergeParts", "error": 0, "count": "1"},
+		},
+	})
+	rows := runCheck(t, "merges_stalled", "cloud", b)
+	if len(rows) != 1 || rows[0]["hostname"] != "h1" || rows[0]["new_parts"] != int64(101) || rows[0]["failed_merges"] != int64(51) {
+		t.Fatalf("merges_stalled over the per-host file: %v", rows)
+	}
+	if rows := runCheck(t, "background_operation_failures", "cloud", b); len(rows) != 1 || rows[0]["failures"] != int64(51) {
+		t.Fatalf("background_operation_failures over the per-table file: %v", rows)
+	}
+}
+
+// A cloud bundle whose per-replica file is missing (failed, skipped, out of
+// budget) still has part_log_3_days — summed over the replicas. Read as if
+// it were per replica, one healthy replica's merge hides its stalled peer:
+// 101 new parts on each of two replicas, one merge on the second, and the
+// rule stays clean. The check says the per-replica file was not collected
+// instead of answering from the sum.
+func TestCheck_MergesStalled_SummedFileWithoutPerHostIsNotCollected(t *testing.T) {
+	h := hoursBack(1)
+	b := fixture(t, map[string][]row{"system.part_log_3_days": {
+		{"time": h, "hostname": "", "event_type": "NewPart", "error": 0, "count": "202", "replicas": "2"},
+		{"time": h, "hostname": "", "event_type": "MergeParts", "error": 0, "count": "1", "replicas": "1"},
+	}})
+	c, err := lookupCheck("go:merges_stalled")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := c(b, "cloud")
+	nc, ok := err.(*bundle.NotCollected)
+	if !ok || nc.Collector != "system.part_log_by_host_3_days" {
+		t.Fatalf("want NotCollected for system.part_log_by_host_3_days, got rows=%v err=%v", rows, err)
+	}
+}

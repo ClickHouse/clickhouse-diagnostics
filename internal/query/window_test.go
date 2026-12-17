@@ -332,3 +332,58 @@ func TestSysPlaceholderWithoutModeIsRefused(t *testing.T) {
 		t.Errorf("cloud expansion broken: %s", got)
 	}
 }
+
+// In cloud collection part_log is read from every replica. Keyed by host and
+// table it repeats each table's row once per replica: 24 M rows and 7.8 GiB
+// for three days of a 30-replica cluster, 17 times the rows without the host.
+// The collection is split: part_log_3_days is per table, summed over the
+// replicas (the host stays on rows that carry an error, `replicas` counts the
+// hosts), and part_log_by_host_3_days is per replica, summed over the tables.
+func TestCloudPartLog_SplitPerTableAndPerHost(t *testing.T) {
+	for _, f := range []string{"../../queries.cloud/system.part_log_3_days.sql", "../../queries.cloud/23.11.1.0/system.part_log_3_days.sql"} {
+		sql := stripSQLComments(readFileForTest(t, f))
+		if strings.Contains(sql, "GROUP BY ALL") {
+			t.Errorf("%s: GROUP BY ALL keys the rows by host again; name the keys", f)
+		}
+		for _, want := range []string{"if(error != 0,", "AS hostname", "AS replicas", "uniqExact("} {
+			if !strings.Contains(sql, want) {
+				t.Errorf("%s: lacks %q", f, want)
+			}
+		}
+		// topK keeps a large state per group: it took the per-table query from
+		// 11 MiB to the server's memory limit on a 4-node test cluster.
+		if strings.Contains(sql, "topK") {
+			t.Errorf("%s: topK state per group is too large for this GROUP BY", f)
+		}
+	}
+	byHost := readFileForTest(t, "../../queries.cloud/system.part_log_by_host_3_days.sql")
+	if tier, err := ParseTier(byHost); err != nil || tier != TierEssential {
+		t.Errorf("part_log_by_host_3_days: tier %q, %v; want essential (merges_stalled reads it)", tier, err)
+	}
+	sql := stripSQLComments(byHost)
+	for _, want := range []string{"AS hostname", "event_type", "merge_reason", "error", "AS tables", "{from:3d}", "{to:now}", "clusterAllReplicas(default, system.part_log)"} {
+		if !strings.Contains(sql, want) {
+			t.Errorf("part_log_by_host_3_days lacks %q", want)
+		}
+	}
+	for _, not := range []string{"table_name", "partition_id", "part_name", "GROUP BY ALL"} {
+		if strings.Contains(sql, not) {
+			t.Errorf("part_log_by_host_3_days must not carry %q: it is the per-replica total", not)
+		}
+	}
+}
+
+// stripSQLComments drops whole-line and trailing `--` comments, so a test
+// can assert on the statement without matching words in its documentation.
+func stripSQLComments(sql string) string {
+	var out []string
+	for _, line := range strings.Split(sql, "\n") {
+		if i := strings.Index(line, "--"); i >= 0 {
+			line = line[:i]
+		}
+		if strings.TrimSpace(line) != "" {
+			out = append(out, line)
+		}
+	}
+	return strings.Join(out, "\n")
+}
